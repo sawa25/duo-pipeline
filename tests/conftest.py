@@ -8,9 +8,15 @@ XDG-переменные указывают во временный катало
 
 Панель квоты дашборда по умолчанию стучится в Chrome на :9223 — в тестах умолчание сводится к порту 1
 (там никто не слушает), чтобы случайный запрос не коснулся настоящего браузера машины.
+
+CLAUDE_* env-рычаги машины (CLAUDE_STREAM_IDLE_TIMEOUT_MS, CLAUDE_CODE_MAX_OUTPUT_TOKENS и т.п. —
+экспортируются для длинных прогонов исполнителя) снимаются: тесты env-сборки задают свои значения,
+ассерты «X not in env» не должны зависеть от окружения машины.
 """
 
 from __future__ import annotations
+
+import os
 
 import pytest
 
@@ -23,4 +29,7 @@ def _xdg_isolation(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
     monkeypatch.delenv("DUO_REPO", raising=False)
     monkeypatch.delenv("DUO_GATES_CPUS", raising=False)
+    for var in list(os.environ):
+        if var.startswith("CLAUDE_"):
+            monkeypatch.delenv(var, raising=False)
     monkeypatch.setitem(dashboard_quota.DEFAULTS, "chrome_port", 1)

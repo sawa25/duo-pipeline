@@ -112,6 +112,10 @@ def test_trailing_period_recognized():  # D2: «**Е1.**» и «Е1.» — ID; �
     assert sorted(ids) == ["Е1", "Е2"]
 
 
+def test_yo_in_right_boundary():  # «Е1ёж» не даёт Е1: Ёё в правой границе, симметрично (?<!\w) слева
+    assert duo.extract_errata_ids("## Эрраты\n- Е1ёж попугаев\n- Е2 ок\n") == {"Е2": "Е2"}
+
+
 def test_fences_are_ignored():  # ID внутри ``` в плане не извлекается; в отчёте не покрывает
     section = "## Эрраты\n- Е1 — вне блока\n\n```\nЕ2 — внутри блока\n```\n- Е3 — после\n"
     assert sorted(duo.extract_errata_ids(section)) == ["Е1", "Е3"]
