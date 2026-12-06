@@ -303,6 +303,13 @@ DEFAULTS = {
     # при rc != 0 — то же, когда команду не поменять; Н32), `timeout_sec`. Идут в дереве серии
     # под замками `resources`; вердикт PASS/FAIL/INCONCLUSIVE пишется в state.json, `phase` не меняется.
     "acceptance": {"steps": []},
+    # `duo dashboard start|stop|status|serve`: локальная веб-панель просмотра серий и выбора моделей персонажей.
+    # Отдельный процесс, на серии не влияет; слушает ТОЛЬКО host (по умолчанию 127.0.0.1)
+    # `quota` — панель квоты подписки GLM: читается из вкладки z.ai в Chrome с отладкой на chrome_port (если она
+    # открыта и залогинена); недоступность этого источника панель не ломает (dashboard_quota.py)
+    "dashboard": {"host": "127.0.0.1", "port": 8765,
+                  "quota": {"enabled": True, "chrome_port": 9223, "refresh_sec": 60, "timeout_sec": 8,
+                            "timezone": "Europe/Moscow"}},
 }
 
 
@@ -427,6 +434,41 @@ def guard_config_problems(cfg: dict) -> list[str]:
         v = sv["max_quota_resumes"]
         if isinstance(v, bool) or not isinstance(v, int) or v < 0:
             bad.append(f"supervisor.max_quota_resumes: ожидается целое ≥ 0, не {v!r}")
+    dsh = cfg.get("dashboard")
+    if dsh is not None:
+        if not isinstance(dsh, dict):
+            bad.append("dashboard должен быть объектом {host, port}")
+        else:
+            if "port" in dsh:
+                v = dsh["port"]
+                if isinstance(v, bool) or not isinstance(v, int) or not (0 <= v <= 65535):
+                    bad.append(f"dashboard.port: ожидается целое 0..65535, не {v!r}")
+            if "host" in dsh and (not isinstance(dsh["host"], str) or not dsh["host"].strip()):
+                bad.append(f"dashboard.host: ожидается непустая строка, не {dsh['host']!r}")
+            qc = dsh.get("quota")
+            if qc is not None and not isinstance(qc, dict):
+                bad.append("dashboard.quota должен быть объектом {enabled, chrome_port, refresh_sec, timeout_sec, timezone}")
+            elif isinstance(qc, dict):
+                if "enabled" in qc and not isinstance(qc["enabled"], bool):
+                    bad.append(f"dashboard.quota.enabled: ожидается true/false, не {qc['enabled']!r}")
+                if "chrome_port" in qc:
+                    v = qc["chrome_port"]
+                    if isinstance(v, bool) or not isinstance(v, int) or not (1 <= v <= 65535):
+                        bad.append(f"dashboard.quota.chrome_port: ожидается целое 1..65535, не {v!r}")
+                for k, lo, hi in (("refresh_sec", 5, 3600), ("timeout_sec", 1, 60)):
+                    if k in qc:
+                        v = qc[k]
+                        if isinstance(v, bool) or not isinstance(v, (int, float)) or not (lo <= v <= hi):
+                            bad.append(f"dashboard.quota.{k}: ожидается число {lo}..{hi}, не {v!r}")
+                if "timezone" in qc:
+                    tzn = qc["timezone"]
+                    try:
+                        from zoneinfo import ZoneInfo
+                        ZoneInfo(tzn if isinstance(tzn, str) else "")
+                    except Exception:                    # неизвестное имя / нет базы tzdata
+                        if tzn != "Europe/Moscow":       # Москву панель считает и без базы (фикс. UTC+3)
+                            bad.append(f"dashboard.quota.timezone: неизвестный часовой пояс {tzn!r} "
+                                       "(ожидается имя IANA, например `Europe/Moscow`)")
     return bad
 
 
@@ -774,17 +816,28 @@ def _expand_cfg_paths(cfg: dict) -> None:
                 gates[key] = os.path.expandvars(os.path.expanduser(val))
 
 
+def _user_config_path() -> Path:
+    """Машинный (пользовательский) слой конфига: `$XDG_CONFIG_HOME/duo-pipeline/config.json`, вне git.
+    Его пишет дашборд (`duo dashboard`): выбор моделей персонажей действует на ВСЕ проекты машины и не
+    пачкает ни репозиторий инструмента, ни проекты. Сброс на умолчания — удалить ключи из файла."""
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "duo-pipeline" / "config.json"
+
+
 def load_config(path: Path | None, repo: Path | str | None = None) -> dict:
-    """Трёхслойная сборка cfg (R2): DEFAULTS ← <инструмент>/config.json ← <repo>/.duo/config.json.
-    Слои deep_merge'ятся (списки замещаются целиком), пути раскрываются (~/$VAR).
-    `_project_config_path` — путь проектного слоя, если файл существует (иначе None)."""
+    """Четырёхслойная сборка cfg (R2): DEFAULTS ← <инструмент>/config.json ← пользовательский слой
+    (`_user_config_path`, машинный) ← <repo>/.duo/config.json. Слои deep_merge'ятся (списки замещаются
+    целиком), пути раскрываются (~/$VAR); проектный слой сильнее машинного.
+    `_project_config_path` / `_user_config_path` — пути слоёв, если файлы существуют (иначе None)."""
     cfg = json.loads(json.dumps(DEFAULTS))  # deep copy
     project_path = Path(repo).resolve() / ".duo" / "config.json" if repo is not None else None
-    for layer in (path, project_path):
+    user_path = _user_config_path()
+    for layer in (path, user_path, project_path):
         user = _read_json_layer(Path(layer) if layer is not None else None)
         if user:
             deep_merge(cfg, user)
     cfg["_project_config_path"] = str(project_path) if project_path and project_path.exists() else None
+    cfg["_user_config_path"] = str(user_path) if user_path.exists() else None
     _expand_cfg_paths(cfg)
     return cfg
 
@@ -935,12 +988,79 @@ TRANSPORT_POLL_SEC = 15.0
 TRANSPORT_HEARTBEAT_SEC = 120.0
 
 
+# --- журнал вызовов модели (дашборд): transcripts/_usage.jsonl ---------------------------------------------
+# В state.json лежит только общий spent_usd и цена ревью; токенов по моделям нет нигде. Транспорт дописывает
+# по одной JSON-строке на КАЖДЫЙ вызов (успех, ответ-ошибка, idle-kill, нет result) — это чисто учётный
+# файл: его читает `duo dashboard`, оркестратор — никогда, любая ошибка записи ход серии не меняет.
+USAGE_LOG_NAME = "_usage.jsonl"
+
+
+def _int0(v) -> int:
+    if isinstance(v, bool):
+        return 0
+    try:
+        return max(int(v), 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _tokens_of(d: dict) -> dict:
+    """Токены из `usage` (snake_case) или элемента `modelUsage` (camelCase) → {in, out, cache_read, cache_write}."""
+    def pick(*keys: str) -> int:
+        for k in keys:
+            if k in d:
+                return _int0(d.get(k))
+        return 0
+    return {"in": pick("input_tokens", "inputTokens"), "out": pick("output_tokens", "outputTokens"),
+            "cache_read": pick("cache_read_input_tokens", "cacheReadInputTokens"),
+            "cache_write": pick("cache_creation_input_tokens", "cacheCreationInputTokens")}
+
+
+def usage_by_model(res: dict, fallback_model: str, cost: float) -> dict[str, dict]:
+    """События `result` claude CLI → {модель: {in, out, cache_read, cache_write, cost_usd}}.
+    Источник — `modelUsage` ({модель: {inputTokens, outputTokens, …, costUSD}}); нет его — суммарный `usage`
+    целиком на `fallback_model` (фактическая модель алиаса по профилю либо сам алиас) с ценой вызова."""
+    out: dict[str, dict] = {}
+    mu = res.get("modelUsage")
+    if isinstance(mu, dict):
+        for name, d in mu.items():
+            if isinstance(d, dict):
+                try:
+                    c = float(d.get("costUSD") if d.get("costUSD") is not None else d.get("cost_usd") or 0.0)
+                except (TypeError, ValueError):
+                    c = 0.0
+                out[str(name)] = {**_tokens_of(d), "cost_usd": round(c, 6)}
+    if not out and isinstance(res.get("usage"), dict):
+        out[fallback_model or "?"] = {**_tokens_of(res["usage"]), "cost_usd": round(float(cost or 0.0), 6)}
+    return out
+
+
+def append_usage_record(path: Path | None, rec: dict) -> str | None:
+    """Одна JSON-строка в журнал вызовов: единый `os.write` на `O_APPEND` (ревьюеры дуэта — разные потоки,
+    строки не рвутся). None — записано (или журнал не задан); иначе — текст ошибки, исключения НЕТ."""
+    if path is None:
+        return None
+    try:
+        data = (json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+    except (OSError, TypeError, ValueError) as e:
+        return f"{type(e).__name__}: {e}"
+    return None
+
+
 class ClaudeGlm:
     def __init__(self, cfg: dict):
         self.cfg = cfg
         self.config_dir = cfg["claude_config_dir"]
         self.model = cfg["model"]
         self._tls = threading.local()           # статистика вызова: свой счётчик у каждого потока
+        self.usage_log: Path | None = None      # журнал вызовов (Pipeline задаёт путь; None — не писать)
+        self._usage_warned = False
 
     # --- статистика обращений к инструментам (guard пустого ревью, 29.10.2026) -------------
     # Боевой инцидент: проверяющий вернул ACCEPT, не прочитав ни одного файла («нет инструментов»),
@@ -1062,6 +1182,7 @@ class ClaudeGlm:
         session_id = None
         cost = 0.0
         got_result = False
+        res_ev: dict = {}                   # событие result целиком — для журнала вызовов (токены по моделям)
         # Н38: итог вызова для классификатора неполного отчёта. tail — тексты сообщений ПОСЛЕ последнего
         # tool_use (финальный ответ; при max_tokens claude CLI продолжает ход НОВЫМ сообщением, а в
         # result.result остаётся лишь последнее). stop_reason в потоке у assistant-событий не заполнен —
@@ -1157,22 +1278,50 @@ class ClaudeGlm:
                 session_id = ev.get("session_id")
                 cost = float(ev.get("total_cost_usd") or 0.0)
                 got_result = True
+                res_ev = ev
                 for k in ("stop_reason", "is_error", "api_error_status", "subtype", "terminal_reason", "num_turns"):
                     if k in ev:
                         meta[k] = ev.get(k)
                 if ev.get("result"):
                     text_parts = [ev["result"]]
         meta["tail_msgs"] = [p for p in meta["tail_msgs"] if p]     # сообщения без текста (чистое мышление)
+
+        def ledger(outcome: str) -> None:
+            """Строка журнала вызовов (см. USAGE_LOG_NAME). Никогда не бросает: учёт не должен ронять серию."""
+            if self.usage_log is None:
+                return
+            try:
+                real = profile_model(self.cfg, alias)
+                rec = {"v": 1, "ts": datetime.now().isoformat(timespec="seconds"), "epoch": round(time.time(), 3),
+                       "role": role, "persona": persona, "tag": tag, "alias": alias,
+                       "model": real or alias, "effort": effort, "mode": mode,
+                       "models": usage_by_model(res_ev, real or alias, cost),
+                       "cost_usd": round(cost, 6),
+                       "duration_ms": _int0(res_ev.get("duration_ms")),
+                       "wall_ms": int((time.time() - call_started) * 1000),
+                       "num_turns": _int0(res_ev.get("num_turns")),
+                       "ok": outcome == "result", "outcome": outcome, "session_id": session_id}
+                err = append_usage_record(self.usage_log, rec)
+            except Exception as e:                          # учёт не должен ронять серию
+                err = f"{type(e).__name__}: {e}"
+            if err and not self._usage_warned:
+                self._usage_warned = True
+                print(f"ЖУРНАЛ ВЫЗОВОВ: не пишется ({err}); на ход серии не влияет, дашборд не увидит токены",
+                      file=sys.stderr, flush=True)
+
         if idle_killed and not got_result:
+            ledger("idle_kill")
             raise ClaudeTransportError(
                 f"таймаут неактивности {idle_limit}s (нет событий stream-json; процесс убит)",
                 session_id=session_id, cost=cost,
             )
         if not got_result:
+            ledger("no_result")
             rc = proc.poll()
             err = (proc.stderr.read() or "")[:300] if proc.poll() is not None else ""
             raise ClaudeTransportError(f"claude завершился без result-события (rc={rc}): {err}",
                                        session_id=session_id, cost=cost)
+        ledger("result_error" if meta.get("is_error") else "result")
         return "".join(text_parts), session_id, cost
 
 
@@ -4069,6 +4218,9 @@ class Pipeline:
             cfg["model"] = scfg.get("model", "haiku")
             cfg["git"]["auto_branch"] = False
         self.t = ClaudeGlm(cfg)
+        # журнал вызовов модели (токены/цена по моделям) для `duo dashboard`; чисто учётный файл рядом с
+        # транскриптами — оркестратор его не читает, сбой записи ход серии не меняет
+        self.t.usage_log = self.task_dir / "transcripts" / USAGE_LOG_NAME
         # pipev3 P2 (B1): git.isolation=worktree — серия работает в собственном
         # worktree <repo>/<worktrees_dir>/<task> (ветка duo/<task>), артефакты —
         # в основном дереве (симлинк из worktree). shared — прежнее поведение:
@@ -4514,13 +4666,17 @@ class Pipeline:
             return bool((force_continue or resume) and isinstance(h, dict) and h.get("resumable"))
         return False
 
+    def _configured_executor_alias(self) -> str:
+        """Алиас исполнителя по КОНФИГУ (слои инструмента/машины/проекта), без флага запуска."""
+        if self.solo:
+            return str(self.cfg.get("model") or "")          # __init__ уже положил сюда solo.model
+        return role_model(self.cfg, "executor")
+
     def _executor_alias(self) -> str:
         """Алиас исполнителя НОВОЙ серии: флаг > solo.model (solo) > models.executor > model."""
         if self.executor_model_flag:
             return self.executor_model_flag
-        if self.solo:
-            return str(self.cfg.get("model") or "")          # __init__ уже положил сюда solo.model
-        return role_model(self.cfg, "executor")
+        return self._configured_executor_alias()
 
     def _pin_executor_model(self, st: dict) -> None:
         """Н33: исполнитель живёт в ОДНОЙ сессии серии (resume через план/правки/имплементацию), а смена
@@ -4537,14 +4693,22 @@ class Pipeline:
                          f"(одна сессия исполнителя на серию) — начни новую серию либо оставь {pinned}")
             return
         if want:
-            alias = want
+            alias, source = want, "flag"
+            configured = self._configured_executor_alias()
+            if configured and configured != want:
+                # флаг перебивает выбор владельца (машинный слой/дашборд, проектный конфиг): раньше это было
+                # молчаливо — серия работала на другой модели, чем показывали настройки
+                log(self.task_dir, f"МОДЕЛЬ: флаг --executor-model {want} перебивает настройку исполнителя "
+                                   f"({configured}) — серия закреплена на {want}; настройка действует для серий "
+                                   f"без флага")
         elif st.get("executor_session"):
-            alias = str(self.cfg.get("model") or "") if self.solo else "opus"
+            alias, source = (str(self.cfg.get("model") or "") if self.solo else "opus"), "legacy"
             log(self.task_dir, f"МОДЕЛЬ: серия начата до закрепления модели — исполнитель остаётся на "
                                f"алиасе {alias}")
         else:
-            alias = self._executor_alias()
+            alias, source = self._executor_alias(), "config"
         st["executor_model"] = alias
+        st["executor_model_source"] = source               # flag|config|legacy — для дашборда и разбора «почему 5.4»
         self.save_state(st)
 
     def log_models(self, st: dict) -> None:
@@ -5919,6 +6083,7 @@ def enter_rework(p: Pipeline, st: dict, phase: str, rev_name: str, source: str,
     if not keep_session:
         st.pop("executor_session", None)   # свежая сессия: план/ревью/дифф исполнитель получает явно
         st.pop("executor_model", None)     # Н33: новая сессия — модель исполнителя разрешается заново
+        st.pop("executor_model_source", None)
     st["stop_reason"] = f"ручная доработка ({phase}) по {rev_name}" + (f": {note}" if note else "")
 
 
@@ -6485,7 +6650,7 @@ def lock_held(task_dir: Path) -> bool:
 
 
 def classify_task(task_dir: Path, now: float | None = None, stale_sec: float = 300.0,
-                  dead_max_age_sec: float = 86400.0) -> dict:
+                  dead_max_age_sec: float = 86400.0, alive: bool | None = None) -> dict:
     """Состояние серии для сторожей (чистая функция: lock + state.json; ничего не меняет).
 
     kind: running — жив (lock занят); done; idle — стоит на пороге (impl_pending, нет запуска,
@@ -6494,6 +6659,10 @@ def classify_task(task_dir: Path, now: float | None = None, stale_sec: float = 3
     kill -9/OOM/перезагрузка) и не старше dead_max_age_sec (давние «трупы» и ни разу не
     запускавшиеся серии — idle, не dead); starting — активная фаза, lock свободен, state
     свежий (старт или смена процесса); unknown — нет/битый state.json.
+
+    `alive` — готовый ответ «держит ли кто-то .lock»: передаёт тот, кто НЕ должен трогать замок серии
+    (дашборд проверяет по /proc/locks, не беря flock — проба LOCK_SH на микросекунды могла бы дать
+    стартующему оркестратору ложное «уже выполняется»). None — проба `lock_held`, как раньше.
     """
     now = time.time() if now is None else now
     task_dir = Path(task_dir)
@@ -6502,7 +6671,7 @@ def classify_task(task_dir: Path, now: float | None = None, stale_sec: float = 3
     except (OSError, json.JSONDecodeError):
         return {"task": task_dir.name, "kind": "unknown", "phase": "?", "alive": False}
     phase = st.get("phase", "?")
-    alive = lock_held(task_dir)
+    alive = lock_held(task_dir) if alive is None else bool(alive)
     age = now - float(st.get("state_updated_at") or 0.0)
     h = st.get("halt") if isinstance(st.get("halt"), dict) else None
     if phase == "done":
@@ -8386,6 +8555,12 @@ def main() -> None:
                    help="подтверждать неинтерактивно (напр., git init вне репозитория)")
     p.add_argument("--no-register", action="store_true", help="не регистрировать проект в реестре надзора")
     sub.add_parser("selftest")
+    p = sub.add_parser("dashboard", help="локальная веб-панель: серии (режим, фаза, время, модели, токены, $) и выбор "
+                                         "моделей персонажей; отдельный процесс, на серии не влияет")
+    p.add_argument("action", choices=["start", "stop", "status", "serve"],
+                   help="start — запустить в фоне; stop — остановить; status — работает ли; serve — на переднем плане")
+    p.add_argument("--host", help="адрес (по умолчанию dashboard.host из конфига, 127.0.0.1)")
+    p.add_argument("--port", type=int, help="порт (по умолчанию dashboard.port из конфига, 8765)")
 
     args = ap.parse_args()
     # R1: корень проекта ДО сборки cfg — от него зависит проектный слой .duo/config.json
@@ -8394,8 +8569,8 @@ def main() -> None:
     config_path = Path(args.config)
     legacy_repo = (_read_json_layer(config_path) or {}).get("repo")
     repo_root: Path | None
-    if args.cmd == "projects":
-        repo_root = None                 # корень не нужен: таблица ходит по реестру
+    if args.cmd in ("projects", "dashboard"):
+        repo_root = None                 # корень не нужен: таблица/панель ходят по реестру
     else:
         repo_root = resolve_repo(flag=args.repo, legacy=legacy_repo, cmd=args.cmd)
     cfg = load_config(config_path, repo=repo_root)
@@ -8414,6 +8589,11 @@ def main() -> None:
         cmd_supervise(cfg, args, single=repo_root is not None)
     elif args.cmd == "projects":
         cmd_projects(cfg, args)
+    elif args.cmd == "dashboard":
+        # логика — в соседнем модуле (как archive/audit): панель не часть оркестратора, ленивый импорт
+        sys.path.insert(0, str(SCRIPT_DIR))
+        from dashboard_cmd import cmd_dashboard
+        sys.exit(cmd_dashboard(cfg, args, sys.modules[__name__]))
     elif args.cmd == "setup":
         cmd_setup(cfg, args, repo_root)
     elif args.cmd == "errata":

@@ -271,6 +271,45 @@ def test_executor_model_flag_pins_new_series(tmp_path: Path):
     assert _state(td)["executor_model"] == "rv"
 
 
+def test_executor_flag_overriding_config_is_logged_and_recorded(tmp_path: Path):
+    """Случай «отключил 5.4 в настройках, а серия идёт на 5.4»: флаг запуска перебивает models.executor молча —
+    теперь это строка в журнале и признак источника в state (его показывает дашборд)."""
+    repo = _init_repo(tmp_path)
+    td = _mk_task(repo)
+    p = duo.Pipeline(_rcfg(tmp_path, repo), "demo", mode="pair", executor_model="rv")   # конфиг: исполнитель ex
+    p._pin_executor_model(p.load_state())
+    st = _state(td)
+    assert st["executor_model"] == "rv" and st["executor_model_source"] == "flag"
+    log = _log_text(p)
+    assert "флаг --executor-model rv перебивает настройку исполнителя (ex)" in log
+
+
+def test_executor_flag_equal_to_config_is_not_reported_as_override(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    td = _mk_task(repo)
+    p = duo.Pipeline(_rcfg(tmp_path, repo), "demo", mode="pair", executor_model="ex")
+    p._pin_executor_model(p.load_state())
+    assert _state(td)["executor_model_source"] == "flag"
+    assert "перебивает" not in _log_text(p)
+
+
+def test_executor_source_is_config_without_flag(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    td = _mk_task(repo)
+    p = duo.Pipeline(_rcfg(tmp_path, repo), "demo", mode="pair")
+    p._pin_executor_model(p.load_state())
+    assert _state(td)["executor_model_source"] == "config" and "перебивает" not in _log_text(p)
+
+
+def test_executor_source_is_legacy_for_series_started_before_pinning(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    td = _mk_task(repo)
+    _set_state(td, phase="impl", executor_session="SESS-OLD")
+    p = duo.Pipeline(_rcfg(tmp_path, repo), "demo", mode="pair")
+    p._pin_executor_model(p.load_state())
+    assert _state(td)["executor_model_source"] == "legacy"
+
+
 def test_legacy_series_with_session_keeps_old_alias(tmp_path: Path):
     # серия, начатая до закрепления: сессия есть, пина нет → остаётся на алиасе, на котором работала
     # (раньше все роли ходили через `opus`, solo — через solo.model), а не «переезжает» на models.executor
@@ -303,6 +342,7 @@ def test_rework_without_keep_session_releases_executor_model(tmp_path: Path):
     duo.cmd_rework(_cfg2(tmp_path, repo), _rw_ns(phase="plan", review=ext))
     after = _state(td)
     assert "executor_session" not in after and "executor_model" not in after   # новая сессия — модель заново
+    assert "executor_model_source" not in after
     _set_state(td, phase="impl_pending", plan_version=1, executor_session="S2", executor_model="ex")
     duo.cmd_rework(_cfg2(tmp_path, repo), _rw_ns(phase="plan", review=ext, keep_session=True))
     kept = _state(td)
