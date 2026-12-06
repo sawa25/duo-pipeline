@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="duo-token" content="__DUO_TOKEN__">
+<title>duo dashboard</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>duo dashboard</h1>
+  <nav>
+    <button id="tab-series" class="tab active" type="button">Пайплайны</button>
+    <button id="tab-models" class="tab" type="button">Модели персонажей</button>
+  </nav>
+  <div class="spacer"></div>
+  <span id="updated" class="muted"></span>
+  <label class="muted"><input id="pause" type="checkbox"> пауза</label>
+</header>
+
+<main>
+  <div id="quota" class="quota"></div>
+  <section id="view-series">
+    <div id="summary" class="cards"></div>
+    <div id="errors"></div>
+    <div class="filters">
+      <label>проект <select id="f-project"></select></label>
+      <label><input id="f-active" type="checkbox"> только активные</label>
+      <label>поиск <input id="f-q" type="search" placeholder="серия или фраза из лога"></label>
+    </div>
+    <div class="table-wrap">
+      <table id="series-table">
+        <thead>
+          <tr>
+            <th>проект / серия</th><th>режим</th><th>состояние</th><th>фаза (последняя строка лога)</th>
+            <th>старт</th><th>затрачено</th><th>$ (бюджет)</th><th>токены вход / выход</th><th>модели</th>
+          </tr>
+        </thead>
+        <tbody id="series-body"></tbody>
+      </table>
+    </div>
+    <p class="muted note">Токены и деньги по моделям видны у серий, начатых после появления журнала вызовов
+      (<code>transcripts/_usage.jsonl</code>); у старых — только общая сумма и модели из лога.
+      Вызов, который сейчас в полёте, в сумму попадёт после завершения.</p>
+  </section>
+
+  <section id="view-models" hidden>
+    <p class="muted">Выбор действует на все проекты машины и записывается в <code id="user-config"></code>
+      (вне git; проектный <code>.duo/config.json</code> сильнее). Подхватывается при следующем запуске или
+      продолжении серии; уже идущий процесс модель не меняет. Исполнитель у начатой серии закреплён.</p>
+    <div id="models-msg"></div>
+    <div id="exec-pinned"></div>
+    <div class="table-wrap">
+      <table id="models-table">
+        <thead>
+          <tr><th>роль / персонаж</th><th>где используется</th><th>модель</th><th>сейчас</th><th>effort</th><th>состояние</th></tr>
+        </thead>
+        <tbody id="models-body"></tbody>
+      </table>
+    </div>
+    <div class="actions">
+      <button id="models-save" type="button" disabled>Сохранить</button>
+      <button id="models-reset" type="button" disabled>Отменить правки</button>
+    </div>
+    <h2>Состав режимов</h2>
+    <div id="modes" class="modes"></div>
+  </section>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

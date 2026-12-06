@@ -5,11 +5,16 @@
 XDG-переменные указывают во временный каталог теста. DUO_REPO из окружения
 машины убран — иначе он подменял бы разрешение корня в resolve_repo(). Машинные настройки
 (DUO_GATES_CPUS) тоже убраны — иначе они подменяли бы умолчания гейтов.
+
+Панель квоты дашборда по умолчанию стучится в Chrome на :9223 — в тестах умолчание сводится к порту 1
+(там никто не слушает), чтобы случайный запрос не коснулся настоящего браузера машины.
 """
 
 from __future__ import annotations
 
 import pytest
+
+import dashboard_quota
 
 
 @pytest.fixture(autouse=True)
@@ -18,3 +23,4 @@ def _xdg_isolation(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
     monkeypatch.delenv("DUO_REPO", raising=False)
     monkeypatch.delenv("DUO_GATES_CPUS", raising=False)
+    monkeypatch.setitem(dashboard_quota.DEFAULTS, "chrome_port", 1)
