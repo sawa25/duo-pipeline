@@ -44,3 +44,4 @@ id_ed25519*
 *.swp
 *~
 .DS_Store
+docs/reports/
