@@ -117,7 +117,7 @@ import tempfile
 import threading
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -248,6 +248,12 @@ DEFAULTS = {
         "snapshot_max_file_kb": 512,
         "plan_policy": "triage",         # triage | legacy: фаза plan по блокерам, эрраты не блокируют (PLAN_POLICY_*)
         "impl_policy": "strict",         # strict | legacy: факт-вывод тестов в отчёте, фикс класса дефекта (IMPL_POLICY_*)
+        # P14: механическая сверка эррат принятого плана с impl_report ДО вызова ревьюеров
+        # (факт упоминания ID, не правильность — её проверяют ревьюеры). table — ID эрраты
+        # обязан быть в строке таблицы «эрраты → реализация» (подпункт Е4а покрывает Е4);
+        # mention — достаточно упоминания вне блоков кода; off — слой выключен полностью.
+        # Нет ключа / неизвестное значение → table (неизвестное — один WARNING на запуск).
+        "errata_cross_check": "table",
         # guard пустого ревью (pair, 29.10.2026; боевой инцидент: ACCEPT без единого чтения файла).
         # ACCEPT при нуле обращений к инструментам не засчитывается: один повтор с жёстким
         # напоминанием, затем halt kind=review_empty. enabled=false — прежнее поведение.
@@ -1896,6 +1902,124 @@ def read_plan_errata(base: Path, plan_rel: str) -> str:
         return extract_errata((Path(base) / plan_rel).read_text(encoding="utf-8"))
     except OSError:
         return ""
+
+
+# P14: механическая сверка эррат принятого плана с impl_report на границе impl-итерации,
+# ДО вызова ревьюеров (полевой инцидент: отчёт упоминал 3 эрраты из 10, ревьюеры не заметили).
+# Слой проверяет ФАКТ УПОМИНАНИЯ ID эрраты в таблице «эрраты → реализация», правильность
+# реализации по-прежнему проверяют ревьюеры. Управление — review.errata_cross_check.
+ERRATA_XCHECK_MODES = ("table", "mention", "off")
+# D1: в реальных планах ID пишутся кириллической «Е» (52 из 52 обследованных планов); латинская
+# E и «Э» — эквивалентные написания того же ID, канон — кириллическая «Е» + цифры. Границы
+# токена: слева не \w; справа не буква/цифра и не «.»+цифра (но «Е1.» в конце фразы — ID, D2).
+_ERRATA_ID_RE = re.compile(r"(?<!\w)([ЕEЭ])([0-9]+)(?![A-Za-zА-Яа-я0-9])(?!\.[0-9])")
+_ERRATA_TABLE_LINE_RE = re.compile(r"^\s*\|.+\|\s*$")
+
+
+def errata_section_full(plan_text: str) -> str:
+    """Раздел эррат плана ЦЕЛИКОМ: от первого ERRATA_HEADING до конца файла, без потолка
+    ERRATA_PROMPT_CAP — сверке нужны ВСЕ ID, а промптовый extract_errata режет хвост."""
+    m = ERRATA_HEADING.search(plan_text or "")
+    return "" if not m else plan_text[m.start():]
+
+
+def strip_errata_blocks(text: str) -> str:
+    """Вырезать ограждённые блоки кода и HTML-комментарии (общий построчный автомат).
+
+    Блок кода — строка, начинающаяся с ``` или ~~~ (после пробелов); закрывается строкой
+    с ТЕМ ЖЕ маркером. Комментарий — от вхождения `<!--` в строке (в любом месте, не только
+    в начале — ревью Н1) до строки с `-->` (многострочные тоже); строки открытия/тела/
+    закрытия отбрасываются целиком — маркеры оркестратора `<!-- duo:errata … -->`
+    содержимым не считаются. Незакрытый блок/комментарий тянется до конца файла
+    (fail-safe: содержимое не попадает ни в извлечение, ни в покрытие).
+    """
+    kept: list[str] = []
+    fence = ""
+    in_comment = False
+    for ln in (text or "").splitlines():
+        stripped = ln.lstrip()
+        if fence:
+            if stripped.startswith(fence):
+                fence = ""
+            continue
+        if in_comment:
+            if "-->" in ln:
+                in_comment = False
+            continue
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            fence = stripped[:3]
+            continue
+        open_at = ln.find("<!--")
+        if open_at >= 0:
+            if ln.find("-->", open_at) < 0:      # закрытие ДО открытия (раннее -->) не считается
+                in_comment = True
+            continue
+        kept.append(ln)
+    return "\n".join(kept)
+
+
+def extract_errata_ids(section: str) -> dict[str, str]:
+    """ID эррат из раздела плана: {канонический ID: первое написание в плане}.
+
+    Канон — кириллическая «Е» + цифры (Е1, E1 и Э1 — один ID, D1); написание сохраняется
+    дословно и им же слой пишет ID в сообщения. Блоки кода и HTML-комментарии из раздела
+    вырезаются (идемпотентно к уже очищенному тексту).
+    """
+    ids: dict[str, str] = {}
+    for m in _ERRATA_ID_RE.finditer(strip_errata_blocks(section)):
+        ids.setdefault("Е" + m.group(2), m.group(0))
+    return ids
+
+
+def errata_table_lines(text: str) -> list[str]:
+    """Строки таблиц на тексте без блоков кода: группы из ≥2 подряд идущих `|…|`-строк.
+
+    Заголовок и разделитель `|---|` — обычные строки группы (покрывает любая строка
+    таблицы); одиночная строка с `|` таблицей не считается.
+    """
+    out: list[str] = []
+    run: list[str] = []
+    for ln in (text or "").splitlines():
+        if _ERRATA_TABLE_LINE_RE.match(ln):
+            run.append(ln)
+            continue
+        if len(run) >= 2:
+            out.extend(run)
+        run = []
+    if len(run) >= 2:
+        out.extend(run)
+    return out
+
+
+def _errata_cover_re(digits: str) -> re.Pattern[str]:
+    """Токен покрытия ID с данными цифрами (D3): допустима ОДНА буква подпункта (`Е4а`
+    покрывает `Е4`); буквы Е/E/Э эквивалентны; границы токена — как у извлечения."""
+    return re.compile(rf"(?<!\w)[ЕEЭ]{digits}[A-Za-zА-Яа-яЁё]?(?![A-Za-zА-Яа-я0-9])(?!\.[0-9])")
+
+
+def errata_covered_ids(report_text: str, ids: Iterable[str], mode: str) -> set[str]:
+    """Какие канонические ID покрыты отчётом: table — токен в строке таблицы, mention —
+    в тексте. Отчёт читается целиком; блоки кода и HTML-комментарии не покрывают."""
+    clean = strip_errata_blocks(report_text)
+    hay = "\n".join(errata_table_lines(clean)) if mode == "table" else clean
+    covered: set[str] = set()
+    for canon in ids:
+        if _errata_cover_re(canon[1:]).search(hay):
+            covered.add(canon)
+    return covered
+
+
+def errata_xcheck_mode(cfg: dict) -> tuple[str, bool]:
+    """(режим сверки, значение_неизвестно) из review.errata_cross_check.
+
+    Нет ключа / review не dict → ("table", False); неизвестное значение → ("table", True) —
+    вызывающий пишет один WARNING на запуск. Паттерн plan_triage_enabled/impl_strict_enabled.
+    """
+    rv = cfg.get("review")
+    raw = rv.get("errata_cross_check") if isinstance(rv, dict) else None
+    if raw in ERRATA_XCHECK_MODES:
+        return raw, False
+    return "table", raw is not None
 
 
 # pipework3: автоперенос блока «Эрраты к плану» из принятого ревью плана в сам план.
@@ -5027,6 +5151,75 @@ class Pipeline:
         else:
             log(self.task_dir, f"ЭРРАТЫ: в {last['rev']} блока «Эрраты к плану» нет — эррат у плана нет")
 
+    def _errata_cross_check(self, st: dict, cur_v: int, mode: str) -> str | None:
+        """P14: сверка эррат принятого плана с impl_report ДО вызова ревьюеров (факт
+        упоминания ID в таблице «эрраты → реализация», не правильность реализации — её
+        проверяют ревьюеры). None — ревьюеры зовутся как обычно; текст — rev-файл для
+        авто-REVISE без ревьюеров. Обновляет st["errata_xcheck"] (additive; нет ключа =
+        нули), пишет событие `errata_cross_check {json}` в orchestrator.log.
+
+        Нет плана/раздела эррат/отчёта — слой молчит: событий нет, поток как до P14.
+        """
+        if mode == "off":
+            return None
+        plan_path = self.task_dir / f"plan_v{st.get('plan_version', 1)}.md"
+        report_path = self.task_dir / f"impl_report_v{cur_v}.md"
+        try:
+            section = errata_section_full(plan_path.read_text(encoding="utf-8"))
+            report = report_path.read_text(encoding="utf-8") if report_path.is_file() else ""
+        except OSError:
+            return None
+        if not section or not report:
+            return None
+
+        def _event(verdict: str, checked: int, covered: int, missing: list[str], attempt: int) -> None:
+            log(self.task_dir, "errata_cross_check " + json.dumps(
+                {"plan": plan_path.name, "report": report_path.name, "checked": checked,
+                 "covered": covered, "missing": missing, "verdict": verdict, "attempt": attempt},
+                ensure_ascii=False))
+
+        xc = st.setdefault("errata_xcheck", {"no_progress": 0, "last_missing": [], "attempt": 0})
+        xc["attempt"] = int(xc.get("attempt", 0) or 0) + 1
+        ids = extract_errata_ids(section)
+        if not ids:                       # эрраты есть, но без ID — контроль остаётся на ревьюерах
+            self.save_state(st)           # Е2: attempt и ключ переживают рестарт серии
+            _event("skip_no_ids", 0, 0, [], xc["attempt"])
+            log(self.task_dir, f"ВНИМАНИЕ: эрраты без ID — контроль на ревьюерах "
+                               f"({plan_path.name}: раздел эррат не содержит ID)")
+            return None
+        covered = errata_covered_ids(report, ids, mode)
+        missing = [ids[c] for c in ids if c not in covered]   # порядок плана, написания из плана
+        if not missing:                   # Е1(i): pass — первая ветка, ревьюеры зовутся как обычно
+            xc["no_progress"] = 0
+            xc["last_missing"] = []
+            self.save_state(st)
+            _event("pass", len(ids), len(ids), [], xc["attempt"])
+            return None
+        # прогресс = множество непокрытых СТРОГО меньше прошлого (первая проверка — не прогресс)
+        progressed = bool(xc.get("last_missing")) and set(missing) < set(xc["last_missing"])
+        xc["no_progress"] = 0 if progressed else int(xc.get("no_progress", 0) or 0) + 1
+        xc["last_missing"] = list(missing)
+        self.save_state(st)
+        if xc["no_progress"] > 2:         # Е1(iii): петля — ревьюеры + WARNING, авто-REVISE нет
+            _event("limit", len(ids), len(covered), missing, xc["attempt"])
+            log(self.task_dir, f"ВНИМАНИЕ: errata_cross_check — {xc['no_progress']} проверок подряд "
+                               f"без прогресса (непокрыты: {', '.join(missing)}) — вызываю ревьюеров "
+                               f"обычным порядком")
+            return None
+        _event("revise", len(ids), len(covered), missing, xc["attempt"])
+        instruction = ("в impl_report нет таблицы «эрраты → реализация»"
+                       if mode == "table" and not errata_table_lines(strip_errata_blocks(report))
+                       else "дополни таблицу «эрраты → реализация» (строка на каждый ID эрраты) "
+                            "или реализуй недостающее")
+        return (f"# rev — errata_cross_check (механическая сверка оркестратора)\n\n"
+                f"Слой P14 сверил эрраты принятого плана с отчётом ДО вызова ревьюеров: проверен\n"
+                f"только факт упоминания ID эррат в таблице «эрраты → реализация», не правильность\n"
+                f"реализации (её проверяют ревьюеры).\n\n"
+                f"План: `{plan_path.name}`, отчёт: `{report_path.name}`.\n"
+                f"Эрраты, не найденные в отчёте: {', '.join(missing)}.\n\n"
+                f"{instruction}\n\n"
+                f"VERDICT: REVISE\n")
+
     def _boundary_stop(self, st: dict, phase: str, rev_file: Path, arts_rel: str) -> bool:
         """Граница итерации (pipework3): ревью + синтез председателя уже доведены до конца, дальше
         — работа исполнителя. Именно здесь, и только здесь, проверяются лимит итераций и бюджет;
@@ -5356,6 +5549,13 @@ class Pipeline:
         # ---- фаза IMPL ----
         if st["phase"] == "impl":
             st.setdefault("impl_base_head", self.guard.head())
+            # P14: режим сверки эррат — один раз на запуск (WARNING о неизвестном значении
+            # не должен множиться по итерациям)
+            xcheck_mode, xcheck_unknown = errata_xcheck_mode(self.cfg)
+            if xcheck_unknown:
+                log(self.task_dir, f"ВНИМАНИЕ: review.errata_cross_check="
+                                   f"{self.cfg['review']['errata_cross_check']!r} не распознан "
+                                   f"({'|'.join(ERRATA_XCHECK_MODES)}) — работаю как \"table\"")
             ex2 = Executor(self.cfg, self.t, self.task_dir, self.work_path, st)
             v = st.get("impl_version", 0) + 1
             if v == 1:
@@ -5398,6 +5598,39 @@ class Pipeline:
                 delta_note = self._record_snapshot(st, cur_v, tree, arts_rel)
                 self.guard.untracked_list("", self.task_dir / f"untracked_impl_v{cur_v}.txt", arts_rel)
                 self.check_budget(st, soft=True)
+                # P14: механическая сверка эррат ДО вызова ревьюеров; непокрытые → авто-REVISE
+                # без ревью (экономия итерации ревью). Врезка до взятия номера ревью/_mark_review:
+                # маркер «ревью в полёте» — только вокруг настоящего вызова ревьюеров.
+                if xcheck_mode != "off":
+                    xc_rev = self._errata_cross_check(st, cur_v, xcheck_mode)
+                    if xc_rev is not None:
+                        n = self.next_rev_number(st, "impl")
+                        rev_file = self.task_dir / f"rev{n:03d}_impl.md"
+                        rev_file.write_text(xc_rev, encoding="utf-8")
+                        st["impl_iteration"] = it               # растёт ОДИН раз, как у обычной итерации
+                        st.setdefault("verdicts", []).append(
+                            {"rev": rev_file.name, "phase": "impl", "verdict": "REVISE",
+                             "source": "errata_cross_check"})
+                        self.save_state(st)
+                        if self._escalate_if_due(st, "impl", rev_file):   # путь обычного REVISE
+                            return
+                        if self._boundary_stop(st, "impl", rev_file, arts_rel):
+                            return
+                        nv = cur_v + 1
+                        log(self.task_dir, f"IMPL: errata_cross_check — авто-REVISE, "
+                                           f"исполнитель дорабатывает по {rev_file.name}")
+                        self._exec_step(
+                            st, "revise_impl", "impl", nv, rev_file.name,
+                            lambda resumed: ex2.revise_impl(
+                                self.task_text(st),
+                                f"{arts_rel}/plan_v{st['plan_version']}.md",
+                                nv, rev_file,
+                                f"{arts_rel}/diff_impl_v{cur_v}.patch",   # pipework2 P5: arts_rel с <task>
+                                resumed=resumed,
+                            ))
+                        st["impl_version"] = nv
+                        self.save_state(st)
+                        continue
                 n = self.next_rev_number(st, "impl")
                 rev_file = self.task_dir / f"rev{n:03d}_impl.md"
                 self._mark_review(st, "impl", rev_file)
