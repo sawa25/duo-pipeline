@@ -21,6 +21,7 @@
 
 <main>
   <div id="quota" class="quota"></div>
+  <div id="quota-agy" class="quota"></div>
   <section id="view-series">
     <div id="summary" class="cards"></div>
     <div id="errors"></div>
@@ -57,6 +58,20 @@
           <tr><th>роль / персонаж</th><th>где используется</th><th>модель</th><th>сейчас</th><th>effort</th><th>состояние</th></tr>
         </thead>
         <tbody id="models-body"></tbody>
+      </table>
+    </div>
+    <h2>Режимы на Antigravity CLI: expert, gemini, pair2</h2>
+    <p class="muted">Для этих режимов модель выбирается из списка <code>agy models</code> (встроенные Gemini/Claude и
+      пользовательские, например GLM, если обёртка CLI их добавляет); для режимов duo/pair выше — только из моделей GLM
+      (алиасы профиля claude). Уровень рассуждений (effort) зависит от модели: у GLM его нет. Исполнитель у начатой серии
+      закреплён (меняется только effort модели без уровней).</p>
+    <div id="agy-msg"></div>
+    <div class="table-wrap">
+      <table id="agy-table">
+        <thead>
+          <tr><th>режим / роль</th><th>модель</th><th>effort</th><th>сейчас</th><th>состояние</th></tr>
+        </thead>
+        <tbody id="agy-body"></tbody>
       </table>
     </div>
     <div class="actions">

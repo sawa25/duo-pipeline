@@ -11,7 +11,7 @@
 не меняет `state.json`, не копирует сессии без явного `--archive` (в журнале сессии лежат РЕЗУЛЬТАТЫ
 инструментов — содержимое прочитанных файлов и вывод команд, включая секреты).
 
-Режим expert (исполнитель — модель Antigravity CLI): журнал беседы — `<brain_dir>/<conversation_id>/
+Режимы expert/gemini/pair2 (исполнитель — модель Antigravity CLI): журнал беседы — `<brain_dir>/<conversation_id>/
 .system_generated/logs/transcript_full.jsonl` (`expert.agy.brain_dir`, по умолчанию `~/.gemini/antigravity-cli/brain`),
 вызовы инструментов agy приводятся к тем же правилам: `run_command`→Bash, `read_file`→Read, `write_file`/`edit_file`→
 запись. Запрещает исполнение не аудит, а `executor_deny` (переводится в `--settings … permissions.deny`).
@@ -294,9 +294,12 @@ def cmd_audit(cfg: dict, args, task_dir: Path, work_root: Path, state: dict,
     counts["write_zones"] += len(rules["plan_zone"])
     checked = any(counts.values()) or rules["zone_active"]
     ids = session_ids(state)
-    agy = state.get("mode") == "expert"
+    agy = state.get("mode") in ("expert", "gemini", "pair2")
     if agy:
-        brain = Path(os.path.expanduser(str(((cfg.get("expert") or {}).get("agy") or {}).get("brain_dir")
+        # каталог бесед — свойство CLI: `expert.agy.brain_dir`, а у режимов gemini/pair2 его может перекрыть `<режим>.agy`
+        mode = state.get("mode")
+        own = ((cfg.get(mode) or {}).get("agy") or {}).get("brain_dir") if mode in ("gemini", "pair2") else None
+        brain = Path(os.path.expanduser(str(own or ((cfg.get("expert") or {}).get("agy") or {}).get("brain_dir")
                                             or AGY_BRAIN_DEFAULT)))
         files, missing = find_agy_session_files(brain, ids)
         where = f"{brain}/<id>/.system_generated/logs/"

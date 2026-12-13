@@ -1,7 +1,7 @@
 [project]
 name = "duo-pipeline"
 version = "0.1.0"
-description = "Оркестратор «исполнитель ↔ ревью» (solo / pair / duo / expert) для любых git-проектов"
+description = "Оркестратор «исполнитель ↔ ревью» (solo / pair / duo / expert / gemini / pair2) для любых git-проектов"
 requires-python = ">=3.11"
 dependencies = []   # только stdlib: оркестратор — один скрипт
 

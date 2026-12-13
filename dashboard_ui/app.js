@@ -6,6 +6,7 @@ const $ = (id) => document.getElementById(id);
 const TOKEN = (document.querySelector('meta[name="duo-token"]') || {}).content || "";
 const POLL_MS = 5000;
 const QUOTA_POLL_MS = 30000;
+const QUOTA_AGY_POLL_MS = 60000;            // сервер кэширует ответ `agy usage` на минуты: частый опрос процессов не плодит
 
 const KIND_RU = {
   running: "идёт", starting: "стартует", dead: "умерла", halted: "остановлена", idle: "ждёт вас",
@@ -20,7 +21,7 @@ const KIND_HINT = {
 
 const state = {
   tab: "series", overview: null, models: null, expanded: new Set(), details: {}, edits: {}, loading: false,
-  quota: null, quotaLoading: false,
+  quota: null, quotaLoading: false, quotaAgy: null, quotaAgyLoading: false, agyModels: null, agyModelsLoading: false,
 };
 
 function h(tag, attrs, ...kids) {
@@ -282,7 +283,8 @@ function renderModels() {
   const n = Object.keys(state.edits).length;
   $("models-save").disabled = n === 0;
   $("models-reset").disabled = n === 0;
-  $("modes").replaceChildren(...["solo", "pair", "duo", "expert"].map((mode) =>
+  renderAgy();
+  $("modes").replaceChildren(...["solo", "pair", "duo", "expert", "gemini", "pair2"].map((mode) =>
     h("div", { class: "card" }, h("b", {}, mode),
       h("ul", {}, (m.modes[mode] || []).map((e) => h("li", {}, `${e.role}: ${e.label}`, e.effort ? ` · effort ${e.effort}` : ""))))));
 }
@@ -290,6 +292,124 @@ function renderModels() {
 async function loadModels() {
   const res = await api("/api/models");
   if (res.ok) { state.models = res.body; renderModels(); }
+  if (!state.agyModels || !state.agyModels.ok) loadAgyModels();     // без await: `agy models` небыстрая, вкладка не ждёт
+}
+
+// ---------------------------------------------------------------------------------------------- модели agy (expert / gemini / pair2)
+// Список — из `agy models` (кэш на сервере). Варианты одной модели с уровнями свёрнуты в семейство; в конфиге хранится
+// имя семейства и отдельно effort. У модели без уровней (GLM) effort пуст — выбор уровня для неё недоступен.
+
+const DEFAULT_OPT = "__default__";
+const normName = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+const hasEdit = (key) => Object.prototype.hasOwnProperty.call(state.edits, key);
+
+async function loadAgyModels() {
+  if (state.agyModelsLoading) return;
+  state.agyModelsLoading = true;
+  try {
+    const res = await api("/api/agy/models");
+    state.agyModels = res.ok ? res.body
+      : { ok: false, state: "unavailable", families: [], message: res.body.error || `HTTP ${res.status}` };
+  } catch (_) {
+    state.agyModels = { ok: false, state: "unavailable", families: [], message: "панель не отвечает" };
+  } finally { state.agyModelsLoading = false; }
+  if (state.models) renderModels();
+}
+
+const agyFamilies = () => (state.agyModels && state.agyModels.ok ? state.agyModels.families : []);
+// семейство по имени; в пользовательском конфиге мог быть вписан точный slug варианта (`gemini-4-carbon-high`)
+const agyFamily = (name) => agyFamilies().find((f) => normName(f.name) === normName(name))
+  || agyFamilies().find((f) => Object.values(f.slugs || {}).some((s) => normName(s) === normName(name))) || null;
+// значение ключа с учётом несохранённых правок: null — «по умолчанию» (ключ в пользовательском слое не задан)
+const agyValue = (key, original) => (hasEdit(key) ? state.edits[key] : original);
+const agyEffModel = (row) => { const v = agyValue(row.model_key, row.model_value); return v === null || v === undefined ? row.inherited_model : v; };
+const agyEffEffort = (row) => { const v = agyValue(row.effort_key, row.effort_value); return v === null || v === undefined ? row.inherited_effort : v; };
+
+function setEdit(key, val, original) {
+  if (val === (original === undefined ? null : original)) delete state.edits[key];
+  else state.edits[key] = val;
+}
+
+// после смены модели подогнать уровень: у модели без уровней он пуст, у модели с уровнями — один из её уровней
+function harmonizeEffort(row) {
+  const fam = agyFamily(agyEffModel(row));
+  if (!fam) return;
+  const cur = agyEffEffort(row);
+  let want = cur;
+  if (!fam.levels.length) want = "";
+  else if (!cur || !fam.levels.includes(cur)) want = fam.levels.includes("high") ? "high" : fam.levels[fam.levels.length - 1];
+  if (want !== cur) setEdit(row.effort_key, want === row.inherited_effort ? null : want, row.effort_value);
+}
+
+function agyModelSelect(row) {
+  const fams = agyFamilies();
+  const cur = agyValue(row.model_key, row.model_value);
+  const groups = {};
+  for (const f of fams) (groups[f.provider] = groups[f.provider] || []).push(f);
+  const opts = [h("option", { value: DEFAULT_OPT }, `по умолчанию → ${row.inherited_model || "—"}`)];
+  if (cur && !agyFamily(cur)) opts.push(h("option", { value: cur }, `${cur} (нет в списке agy)`));
+  for (const [prov, list] of Object.entries(groups)) {
+    opts.push(h("optgroup", { label: prov }, ...list.map((f) =>
+      h("option", { value: f.name }, f.name + (f.levels.length ? ` · ${f.levels.join("/")}` : " · без уровней")))));
+  }
+  const sel = h("select", { disabled: row.model_locked || !fams.length, onchange: (ev) => {
+    setEdit(row.model_key, ev.target.value === DEFAULT_OPT ? null : ev.target.value, row.model_value);
+    harmonizeEffort(row);
+    renderModels();
+  } }, ...opts);
+  const curFam = cur ? agyFamily(cur) : null;               // slug в конфиге показываем как его семейство
+  sel.value = cur === null || cur === undefined ? DEFAULT_OPT : (curFam ? curFam.name : cur);
+  return sel;
+}
+
+function agyEffortSelect(row) {
+  const fam = agyFamily(agyEffModel(row));
+  const cur = agyValue(row.effort_key, row.effort_value);
+  const noLevels = !!fam && !fam.levels.length;
+  const levels = fam ? fam.levels : ["low", "medium", "high", "xhigh", "max"];
+  const inheritedBad = !!fam && ((noLevels && row.inherited_effort) || (!noLevels && row.inherited_effort && !fam.levels.includes(row.inherited_effort)));
+  const opts = [h("option", { value: DEFAULT_OPT, disabled: inheritedBad }, `по умолчанию → ${row.inherited_effort || "—"}`)];
+  if (noLevels) opts.push(h("option", { value: "" }, "без уровня"));
+  else for (const lv of levels) opts.push(h("option", { value: lv }, lv));
+  const sel = h("select", { disabled: row.effort_locked || (!agyFamilies().length), onchange: (ev) => {
+    setEdit(row.effort_key, ev.target.value === DEFAULT_OPT ? null : ev.target.value, row.effort_value);
+    renderModels();
+  } }, ...opts);
+  sel.value = cur === null || cur === undefined ? DEFAULT_OPT : cur;
+  return sel;
+}
+
+function agyRow(row) {
+  const status = [];
+  if (row.locked) {                                          // блокировки по полям: модель и effort замкнуты независимо
+    const fields = [row.model_locked ? "модель" : "", row.effort_locked ? "effort" : ""].filter(Boolean).join(" и ");
+    status.push(h("span", { class: "chip lock", title: lockText(row.locked_by) }, "занято"), h("div", { class: "small muted" }, `${fields}: ${lockText(row.locked_by)}`));
+  }
+  if (row.soft.length) status.push(h("span", { class: "chip soft", title: lockText(row.soft) }, "ждёт вас"), h("div", { class: "small muted" }, "при продолжении возьмёт новую модель: " + lockText(row.soft)));
+  for (const o of row.project_overrides) status.push(h("div", { class: "small muted" }, `в проекте ${o.project} переопределено (${o.field}): ${o.value}`));
+  if (!status.length) status.push(h("span", { class: "muted" }, "свободно"));
+  const dirty = hasEdit(row.model_key) || hasEdit(row.effort_key);
+  return h("tr", { class: dirty ? "dirty" : "" },
+    h("td", {}, h("div", {}, h("b", {}, row.mode), " · ", row.label)),
+    h("td", {}, agyModelSelect(row)),
+    h("td", {}, agyEffortSelect(row)),
+    h("td", {}, row.effective_model || "—", row.effective_effort ? ` · effort ${row.effective_effort}` : "", h("div", { class: "muted small" },
+      (row.model_value != null || row.effort_value != null) ? "пользователь" : "по умолчанию")),
+    h("td", {}, status));
+}
+
+function renderAgy() {
+  const m = state.models;
+  const body = $("agy-body");
+  if (!m || !body) return;
+  const am = state.agyModels;
+  $("agy-msg").replaceChildren(...(!am
+    ? [h("div", { class: "banner warn" }, "Список моделей agy загружается (команда `agy models` небыстрая)…")]
+    : (!am.ok ? [h("div", { class: "banner warn" }, `Список моделей agy недоступен — выбор отключён: ${am.message || am.state}`)]
+      : (am.stale ? [h("div", { class: "banner warn" }, `Список моделей устарел: ${am.message || ""}`)] : []))));
+  const rows = [];
+  for (const g of (m.agy || [])) for (const r of g.rows) rows.push(agyRow(r));
+  body.replaceChildren(...rows);
 }
 
 async function saveModels() {
@@ -334,7 +454,7 @@ function quotaCard(w, tz, stale) {
       : `сброс ${w.reset_local} ${tz} · через ${fmtLeft(left)}`;
   }
   const detail = w.limit ? `${w.used ?? "?"} из ${w.limit}` : null;
-  const tip = (w.details || []).map((d) => `${d.name}: ${d.used}`).join("\n");
+  const tip = w.tip || (w.details || []).map((d) => `${d.name}: ${d.used}`).join("\n");
   return h("div", { class: "card quota-card" + (stale ? " stale" : ""), title: tip || null },
     h("div", { class: "muted small" }, w.label),
     h("b", {}, pct === null ? "—" : `${Math.round(pct)}%`, h("span", { class: "muted small" }, " использовано")),
@@ -379,6 +499,57 @@ async function loadQuota() {
   renderQuota();
 }
 
+// ---------------------------------------------------------------------------------------------- квота Antigravity
+// Источник — `agy usage --json` (сервер запускает команду из expert.agy.command и кэширует ответ). Плашки те же,
+// что у GLM: процент ИСПОЛЬЗОВАННОГО окна, прогресс, время сброса. Группа моделей — в подписи плашки, список моделей —
+// во всплывающей подсказке. Недоступность — только надпись в этом блоке.
+
+const QUOTA_AGY_STATE_RU = {
+  no_cli: "команда agy не найдена (expert.agy.command)", unavailable: "`agy usage` недоступен или не отвечает",
+  loading: "запрос идёт…",
+};
+
+function renderQuotaAgy() {
+  const q = state.quotaAgy;
+  const box = $("quota-agy");
+  if (!q || q.enabled === false) { box.replaceChildren(); return; }
+  const tz = q.tz_label || "МСК";
+  const wins = [];
+  for (const g of q.groups || []) {
+    for (const w of g.windows || []) {
+      wins.push({ ...w, label: `${g.label} · ${w.label}`,
+        tip: (g.models || []).length ? `Модели группы «${g.name}»: ${g.models.join(", ")}` : "" });
+    }
+  }
+  const notes = [];
+  if (q.state && q.state !== "ok") {
+    const why = QUOTA_AGY_STATE_RU[q.state] || q.state;
+    const soft = q.state === "no_cli" || q.state === "loading";
+    notes.push(h("div", { class: "small " + (soft ? "muted" : "warn-text"), title: q.message || null },
+      wins.length
+        ? `Квота Antigravity: обновить не удалось (${why}) — показаны данные от ${fmtTime(q.fetched_at)}`
+        : `Квота Antigravity: недоступна — ${q.message || why}. Остальная информация панели не затронута.`));
+  }
+  const head = wins.length
+    ? h("div", { class: "small muted quota-head" }, `Квота Antigravity (Gemini, Claude и GPT) · данные от ${fmtTime(q.fetched_at)}`)
+    : null;
+  box.replaceChildren(...[head, wins.length ? h("div", { class: "cards" }, wins.map((w) => quotaCard(w, tz, q.stale))) : null,
+    ...notes].filter(Boolean));
+}
+
+async function loadQuotaAgy() {
+  if (state.quotaAgyLoading) return;
+  state.quotaAgyLoading = true;
+  try {
+    const res = await api("/api/quota/agy");
+    state.quotaAgy = res.ok ? res.body
+      : { enabled: true, ok: false, state: "unavailable", groups: [], message: res.body.error || `HTTP ${res.status}` };
+  } catch (_) {
+    state.quotaAgy = { enabled: true, ok: false, state: "unavailable", groups: [], message: "панель не отвечает" };
+  } finally { state.quotaAgyLoading = false; }
+  renderQuotaAgy();
+}
+
 // ---------------------------------------------------------------------------------------------- каркас
 
 function setTab(tab) {
@@ -408,5 +579,7 @@ $("models-save").addEventListener("click", saveModels);
 $("models-reset").addEventListener("click", () => { state.edits = {}; renderModels(); });
 setInterval(() => { if (!$("pause").checked && !document.hidden) refresh(); }, POLL_MS);
 setInterval(() => { if (!$("pause").checked && !document.hidden) loadQuota(); }, QUOTA_POLL_MS);
+setInterval(() => { if (!$("pause").checked && !document.hidden) loadQuotaAgy(); }, QUOTA_AGY_POLL_MS);
 refresh();
 loadQuota();
+loadQuotaAgy();

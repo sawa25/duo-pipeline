@@ -25,8 +25,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from dashboard_agy_models import AgyModelsService
 from dashboard_data import Data
 from dashboard_quota import QuotaService
+from dashboard_quota_agy import AgyQuotaService
 
 UI_DIR = Path(__file__).resolve().parent / "dashboard_ui"
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
@@ -106,7 +108,8 @@ def url_of(info: dict) -> str:
 # --- HTTP ------------------------------------------------------------------------------------------------------
 
 
-def make_handler(core, cfg: dict, token: str, hosts: set[str], origins: set[str], quota=None):
+def make_handler(core, cfg: dict, token: str, hosts: set[str], origins: set[str], quota=None, agy_quota=None,
+                 agy_models=None):
     class Handler(BaseHTTPRequestHandler):
         server_version = "duo-dashboard"
         protocol_version = "HTTP/1.0"           # без keep-alive: непрочитанное тело отказа не портит следующий запрос
@@ -135,7 +138,7 @@ def make_handler(core, cfg: dict, token: str, hosts: set[str], origins: set[str]
             return (self.headers.get("Host") or "").strip().lower() in hosts
 
         def _data(self) -> Data:
-            return Data(core, cfg)
+            return Data(core, cfg, agy_models=agy_models)
 
         # ----- GET --------------------------------------------------------------------------------------
         def do_GET(self):                                       # имя задано http.server
@@ -163,6 +166,10 @@ def make_handler(core, cfg: dict, token: str, hosts: set[str], origins: set[str]
                     return self._json(200, self._data().models())
                 if u.path == "/api/quota":
                     return self._json(200, quota_snapshot(quota))
+                if u.path == "/api/quota/agy":
+                    return self._json(200, quota_snapshot(agy_quota, groups=True))
+                if u.path == "/api/agy/models":
+                    return self._json(200, agy_models_snapshot(agy_models))
                 if u.path == "/api/series":
                     q = parse_qs(u.query)
                     row = self._data().series_detail((q.get("project") or [""])[0], (q.get("task") or [""])[0])
@@ -210,22 +217,40 @@ def make_handler(core, cfg: dict, token: str, hosts: set[str], origins: set[str]
     return Handler
 
 
-def quota_snapshot(quota) -> dict:
-    """Ответ /api/quota. Квота — побочная информация: любой сбой превращается в «недоступно» ТОЛЬКО для неё
-    (HTTP 200), чтобы остальная панель не зависела ни от Chrome, ни от перегруженного сервиса z.ai."""
+def quota_snapshot(quota, groups: bool = False) -> dict:
+    """Ответ /api/quota (z.ai, `windows`) и /api/quota/agy (Antigravity, `groups`). Квота — побочная информация:
+    любой сбой превращается в «недоступно» ТОЛЬКО для неё (HTTP 200), чтобы остальная панель не зависела ни от
+    Chrome, ни от перегруженного сервиса z.ai, ни от медленной команды agy."""
     try:
         return quota.get()
     except Exception:
         traceback.print_exc()
-        return {"enabled": True, "ok": False, "state": "unavailable", "stale": False, "windows": [],
+        return {"enabled": True, "ok": False, "state": "unavailable", "stale": False,
+                **({"groups": []} if groups else {"windows": []}),
                 "message": "внутренняя ошибка получения квоты (подробности — в журнале панели)"}
 
 
-def build_server(core, cfg: dict, host: str, port: int, quota=None) -> tuple[ThreadingHTTPServer, str]:
+def agy_models_snapshot(service) -> dict:
+    """Ответ /api/agy/models: список моделей Antigravity CLI для выбора в режимах expert/gemini/pair2. Как и квота —
+    побочная информация: любой сбой — «недоступно» (HTTP 200) только для этого блока."""
+    try:
+        return service.get()
+    except Exception:
+        traceback.print_exc()
+        return {"ok": False, "state": "unavailable", "stale": False, "families": [],
+                "message": "внутренняя ошибка получения списка моделей (подробности — в журнале панели)"}
+
+
+def build_server(core, cfg: dict, host: str, port: int, quota=None,
+                 agy_quota=None, agy_models=None) -> tuple[ThreadingHTTPServer, str]:
     """Сервер и токен записи. Для порта 0 допустимые Host/Origin считаются по фактическому порту."""
     token = secrets.token_urlsafe(24)
     if quota is None:
         quota = QuotaService(cfg)
+    if agy_quota is None:
+        agy_quota = AgyQuotaService(cfg, core=core)
+    if agy_models is None:
+        agy_models = AgyModelsService(cfg, core=core)
 
     class Srv(ThreadingHTTPServer):
         daemon_threads = True
@@ -233,7 +258,7 @@ def build_server(core, cfg: dict, host: str, port: int, quota=None) -> tuple[Thr
 
     hosts: set[str] = set()
     origins: set[str] = set()
-    handler = make_handler(core, cfg, token, hosts, origins, quota)
+    handler = make_handler(core, cfg, token, hosts, origins, quota, agy_quota, agy_models)
     srv = Srv((host, port), handler)
     real = srv.server_address[1]
     names = {host, *LOOPBACK} if host in LOOPBACK else {host}

@@ -23,6 +23,9 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from agy_transport import effort_embedded, same_model_name
+
+AGY_MODES = ("expert", "gemini", "pair2")    # режимы на транспорте agy (= duo_pipeline.AGY_MODES; сверяет тест)
 # серии, которые надзор может довести до конца сам (или которые идут прямо сейчас): их персонажи блокируются
 ACTIVE_KINDS = ("running", "starting", "dead", "halted")
 # серия стоит и ждёт человека — не блокирует, но при продолжении возьмёт новую модель (мягкое предупреждение)
@@ -31,6 +34,17 @@ SOFT_MAX_AGE_SEC = 7 * 86400
 
 PERSONA_RU = {"feynman": "Фейнман", "socrates": "Сократ", "torvalds": "Торвальдс", "meadows": "Медоуз"}
 MODEL_ROLE_KEYS = ("models.executor", "models.chairman", "models.reviewer", "solo.model")
+# режимы на agy: модель и уровень рассуждений каждой роли лежат в разделе режима (`pair2.reviewer.model`, …) и
+# выбираются из списка `agy models`; у режимов duo/pair (claude CLI, алиасы GLM) — свои строки матрицы
+AGY_ROLES = (("executor", "исполнитель"), ("reviewer", "проверяющий"))
+AGY_FIELDS = ("model", "effort")
+
+
+def agy_key(mode: str, role: str, field: str) -> str:
+    return f"{mode}.{role}.{field}"
+
+
+AGY_KEYS = tuple(agy_key(m, r, f) for m in AGY_MODES for r, _ in AGY_ROLES for f in AGY_FIELDS)
 
 _SAVE_LOCK = threading.Lock()
 _LEDGER_CACHE: dict[str, tuple[tuple[int, int], dict]] = {}
@@ -278,9 +292,10 @@ def alias_label(real: str, alias: str) -> str:
 class Data:
     """Чтение данных для панели. `core` — рабочий модуль duo_pipeline; `cfg` — cfg запуска (нужен `_config_path`)."""
 
-    def __init__(self, core, cfg: dict, *, now=time.time, proc_locks: str = "/proc/locks"):
+    def __init__(self, core, cfg: dict, *, now=time.time, proc_locks: str = "/proc/locks", agy_models=None):
         self.core = core
         self.cfg = cfg
+        self.agy_models = agy_models                           # сервис списка моделей agy (dashboard_agy_models) или None
         self.now = now
         self.proc_locks = proc_locks
         self._labels: dict[str, dict[str, str]] = {}           # claude_config_dir → {алиас: подпись} на время запроса
@@ -334,7 +349,7 @@ class Data:
     @staticmethod
     def series_mode(st: dict) -> tuple[str, bool]:
         mode = st.get("mode")
-        if mode in ("solo", "pair", "duo", "expert"):
+        if mode in ("solo", "pair", "duo", "expert", "gemini", "pair2"):
             return mode, False
         return ("solo" if st.get("phase") == "solo" else "duo"), True
 
@@ -369,20 +384,20 @@ class Data:
         alias = str(st.get("executor_model") or "")
         if not alias:
             return None
-        if mode == "expert":
-            # expert: закреплён slug из `agy models`, настройка — имя/фрагмент («Gemini 4 Neon»): сравниваем без
-            # регистра и разделителей; профиль claude и его подписи к agy не относятся
-            ex_cfg = self.core.expert_cfg(cfg_p)["executor"]
+        if mode in AGY_MODES:
+            # expert/gemini/pair2: закреплён slug из `agy models`, настройка — имя («Gemini 4 Neon», «GLM 5.3»): сравниваем
+            # по токенам имени без уровней, а не подстрокой («glm-5.3» входит в «glm-5.3-flash» — это разные модели);
+            # профиль claude и его подписи к agy не относятся
+            ex_cfg = self.core.expert_cfg(cfg_p, mode)["executor"]
             configured = str(ex_cfg["model"] or "")
             want_eff = str(ex_cfg.get("effort") or "")
-            a, c = re.sub(r"[^a-z0-9]+", "", alias.lower()), re.sub(r"[^a-z0-9]+", "", configured.lower())
-            # у моделей agy уровень рассуждений зашит в slug: смена expert.executor.effort после старта серии на
+            # у моделей agy уровень рассуждений зашит в slug: смена <режим>.executor.effort после старта серии на
             # закреплённый slug не влияет — это расхождение тоже показываем
             m = re.search(r"(?:^|[^a-z0-9])(xhigh|high|medium|low|max)(?:$|[^a-z0-9])", alias.lower())
             effort_differs = bool(m and want_eff and m.group(1) != want_eff)
             return {"alias": alias, "label": alias, "source": str(st.get("executor_model_source") or ""),
                     "configured": configured, "configured_label": f"{configured} ({want_eff})" if want_eff else configured,
-                    "differs": (bool(c) and c not in a) or effort_differs}
+                    "differs": (bool(configured.strip()) and not same_model_name(alias, configured)) or effort_differs}
         if mode == "solo":
             configured = str((cfg_p.get("solo") or {}).get("model") or cfg_p.get("model") or "")
         else:
@@ -403,8 +418,8 @@ class Data:
         mode, inferred = self.series_mode(st)
         led = ledger_summary(td / "transcripts" / self.core.USAGE_LOG_NAME)
         spent = float(st.get("spent_usd") or 0.0)
-        if mode == "expert":                             # expert.budget_usd = null — без лимита (0 — «не показывать»)
-            base = self.core.expert_cfg(cfg_p).get("budget_usd")
+        if mode in AGY_MODES:                            # <режим>.budget_usd = null — без лимита (0 — «не показывать»)
+            base = self.core.expert_cfg(cfg_p, mode).get("budget_usd")
             limit = (float(base) + float(st.get("budget_extra_usd") or 0.0)) if base else 0.0
         else:
             limit = float(cfg_p.get("limits", {}).get("budget_usd", 0) or 0) + float(st.get("budget_extra_usd") or 0.0)
@@ -560,7 +575,22 @@ class Data:
                 keys.add("models.reviewer")                      # персонаж берёт модель из общего ключа
         if mode == "duo" and "chairman" not in own:
             keys.add("models.chairman")
-        if mode != "expert" and kind in ("running", "starting", "dead") and not st.get("executor_model"):
+        if mode in AGY_MODES:
+            # режимы agy: проверяющий берёт модель и уровень из конфига при каждом (пере)запуске процесса серии;
+            # исполнитель — модель только пока не закреплена в state; уровень — пока не закреплён slug с уровнем,
+            # зашитым в имя (`gemini-4-neon-high`: конфиг на него уже не влияет), а slug без уровня получает его
+            # флагом на каждом вызове — тогда правка уровня действует на живую серию и блокируется
+            sect = layer.get(mode) if isinstance(layer.get(mode), dict) else {}
+            pinned = str(st.get("executor_model") or "")
+            for role, _ru in AGY_ROLES:
+                own_role = sect.get(role) if isinstance(sect.get(role), dict) else {}
+                for field in AGY_FIELDS:
+                    if field in own_role:
+                        continue                                 # ключ у проекта свой
+                    if role == "executor" and pinned and (field == "model" or (field == "effort" and effort_embedded(pinned))):
+                        continue                                 # исполнитель закреплён: на эту серию ключ не влияет
+                    keys.add(agy_key(mode, role, field))
+        if mode not in AGY_MODES and kind in ("running", "starting", "dead") and not st.get("executor_model"):
             ownk = "solo.model" if mode == "solo" else "models.executor"
             sect = layer.get("solo") if mode == "solo" else own
             sub = "model" if mode == "solo" else "executor"
@@ -624,6 +654,14 @@ class Data:
             solo = layer.get("solo") if isinstance(layer.get("solo"), dict) else {}
             if isinstance(solo.get("model"), str):
                 out.setdefault("solo.model", []).append({"project": repo.name, "value": solo["model"]})
+            for mode in AGY_MODES:
+                sect = layer.get(mode) if isinstance(layer.get(mode), dict) else {}
+                for role, _ru in AGY_ROLES:
+                    own_role = sect.get(role) if isinstance(sect.get(role), dict) else {}
+                    for field in AGY_FIELDS:
+                        if isinstance(own_role.get(field), str):
+                            out.setdefault(agy_key(mode, role, field), []).append(
+                                {"project": repo.name, "value": own_role[field]})
         return out
 
     def rows_spec(self, merged: dict) -> list[dict]:
@@ -686,9 +724,63 @@ class Data:
                 "project_overrides": over.get(key, []),
             })
         return {"rows": rows, "models": avail, "modes": self.modes_view(merged, by_alias),
+                "agy": self.agy_rows(tool, user, merged, hard, soft, over),
                 "user_config": str(core._user_config_path()), "user_models": {k: v for k, v in user_models.items()
                                                                               if not str(k).startswith("_")},
                 "drift": [m["label"] for m in avail if m["drift"]], "executor_pinned_other": pinned_other}
+
+    @staticmethod
+    def _union(*lists) -> list[dict]:
+        seen, out = set(), []
+        for lst in lists:
+            for e in lst:
+                key = (e.get("project_path"), e.get("task"))
+                if key not in seen:
+                    seen.add(key)
+                    out.append(e)
+        return out
+
+    def agy_rows(self, tool: dict, user: dict, merged: dict, hard: dict, soft: dict, over: dict) -> list[dict]:
+        """Строки выбора моделей для режимов на agy: по режиму — исполнитель и проверяющий (модель + уровень).
+        Варианты моделей панель берёт отдельным запросом (`/api/agy/models`): `agy models` небыстрая команда."""
+        core = self.core
+        out = []
+        for mode in AGY_MODES:
+            eff, inh = core.expert_cfg(merged, mode), core.expert_cfg(tool, mode)
+            rows = []
+            for role, role_ru in AGY_ROLES:
+                mk, ek = agy_key(mode, role, "model"), agy_key(mode, role, "effort")
+                label = role_ru if role == "executor" else f"{role_ru} {eff['reviewer'].get('name') or ''}".strip()
+                rows.append({
+                    "mode": mode, "role": role, "label": label, "model_key": mk, "effort_key": ek,
+                    "model_value": self._get(user, mk) if isinstance(self._get(user, mk), str) else None,
+                    "effort_value": self._get(user, ek) if isinstance(self._get(user, ek), str) else None,
+                    "effective_model": str(eff[role].get("model") or ""), "effective_effort": str(eff[role].get("effort") or ""),
+                    "inherited_model": str(inh[role].get("model") or ""), "inherited_effort": str(inh[role].get("effort") or ""),
+                    "model_locked_by": self._union(hard.get(mk, [])),
+                    "effort_locked_by": self._union(hard.get(ek, [])),
+                    "locked_by": self._union(hard.get(mk, []), hard.get(ek, [])),
+                    "soft": self._union(soft.get(mk, []), soft.get(ek, [])),
+                    "project_overrides": [*[{**o, "field": "модель"} for o in over.get(mk, [])],
+                                          *[{**o, "field": "effort"} for o in over.get(ek, [])]]})
+            for r in rows:                                       # блокировки по полям: модель и уровень замкнуты независимо
+                r["model_locked"] = bool(r["model_locked_by"])
+                r["effort_locked"] = bool(r["effort_locked_by"])
+                r["locked"] = bool(r["locked_by"])
+            out.append({"mode": mode, "rows": rows})
+        return out
+
+    def agy_families(self) -> tuple[list[dict] | None, str]:
+        """(семейства моделей agy | None, причина недоступности). Берутся у сервиса списка; сбой не бросает."""
+        if self.agy_models is None:
+            return None, "список моделей agy не подключён к панели"
+        try:
+            res = self.agy_models.get()
+        except Exception as e:                                   # noqa: BLE001 — список моделей панель не роняет
+            return None, f"список моделей agy не получен: {type(e).__name__}"
+        if res.get("ok") and res.get("families"):
+            return res["families"], ""
+        return None, str(res.get("message") or "список моделей agy недоступен")
 
     def modes_view(self, merged: dict, by_alias: dict) -> dict:
         """Состав режимов «кто на какой модели» — только для чтения (редактируются строки матрицы)."""
@@ -709,18 +801,84 @@ class Data:
                 out[mode].append(ent(f"{self.persona_label(persona)}: {ph}", core.role_model(merged, "reviewer", persona),
                                      f"models.{persona}"))
         out["duo"].append(ent("председатель", core.role_model(merged, "chairman"), "models.chairman"))
-        # expert идёт через agy: модели — имена из `agy models`, а не алиасы профиля claude; здесь только для чтения
-        # (правится секция expert конфига — docs/CHEATSHEET-CONTROL.md, «Режим expert»)
-        ex = core.expert_cfg(merged)
-        out["expert"] = [
-            {"role": "исполнитель (agy)", "key": "expert.executor.model", "alias": "",
-             "label": str(ex["executor"].get("model") or "—"), "effort": str(ex["executor"].get("effort") or "")},
-            {"role": f"проверяющий {ex['reviewer'].get('name') or 'expert'} (agy)", "key": "expert.reviewer.model",
-             "alias": "", "label": str(ex["reviewer"].get("model") or "—"),
-             "effort": str(ex["reviewer"].get("effort") or "")}]
+        # expert/gemini/pair2 идут через agy: модели — имена из `agy models`, а не алиасы профиля claude; здесь только для
+        # чтения (правится секция режима в конфиге — docs/CHEATSHEET-CONTROL.md, «Режим expert», «Режим gemini», «Режим pair2»)
+        for mode in AGY_MODES:
+            ex = core.expert_cfg(merged, mode)
+            out[mode] = [
+                {"role": "исполнитель (agy)", "key": f"{mode}.executor.model", "alias": "",
+                 "label": str(ex["executor"].get("model") or "—"), "effort": str(ex["executor"].get("effort") or "")},
+                {"role": f"проверяющий {ex['reviewer'].get('name') or mode} (agy)", "key": f"{mode}.reviewer.model",
+                 "alias": "", "label": str(ex["reviewer"].get("model") or "—"),
+                 "effort": str(ex["reviewer"].get("effort") or "")}]
         return out
 
     # ----- сохранение --------------------------------------------------------------------------------------
+
+    def _check_agy_value(self, key: str, v, families: list[dict] | None, why: str) -> str:
+        """Значение ключа `<режим>.<роль>.model|effort` допустимо? Пустая строка — да, иначе текст ошибки.
+        Сброс к умолчанию (None) допустим всегда; имя модели — только из актуального списка `agy models`."""
+        if v is None:
+            return ""
+        field = key.rsplit(".", 1)[1]
+        if not isinstance(v, str):
+            return f"{key}: ожидается строка либо null"
+        if field == "effort":
+            if v not in ("", *self.core.EFFORT_LEVELS):
+                return f"{key}: уровень {v!r} неизвестен (допустимы {', '.join(self.core.EFFORT_LEVELS)} или пусто)"
+            return ""
+        if families is None:
+            return f"{key}: выбор модели невозможен — {why}"
+        from dashboard_agy_models import find_family
+        if find_family(families, v) is None:
+            return f"{key}: модель {v!r} нет в `agy models` ({', '.join(f['name'] for f in families[:12])})"
+        return ""
+
+    def _check_agy_pairs(self, todo: dict, tool: dict, user: dict, families: list[dict] | None) -> str:
+        """Итоговая пара «модель + уровень» затронутой роли согласована: у модели без уровней (GLM) effort пуст.
+        Без списка моделей (сброс к умолчанию, правка одного effort) пара не проверяется — её проверит предполёт серии."""
+        if not families:
+            return ""
+        from dashboard_agy_models import find_family
+        core = self.core
+        pairs = {(k.split(".")[0], k.split(".")[1]) for k in todo if k in AGY_KEYS}
+        for mode, role in sorted(pairs):
+            base = core.expert_cfg(tool, mode)[role]
+
+            def eff(field: str, mode=mode, role=role, base=base):
+                key = agy_key(mode, role, field)
+                v = todo[key] if key in todo else self._get(user, key)
+                return base.get(field) if v is None else v
+            model, effort = str(eff("model") or ""), str(eff("effort") or "")
+            fam = find_family(families, model)
+            if fam is None:
+                return f"{mode}.{role}.model: модель {model!r} нет в `agy models`"
+            if not fam["levels"] and effort:
+                return (f"{mode}.{role}: у модели {fam['name']} нет уровней рассуждений — effort должен быть пустым, "
+                        f"а не {effort!r}")
+        return ""
+
+    @staticmethod
+    def _put(d: dict, path: list[str], v) -> None:
+        """Записать (или удалить при None) значение по пути `a.b.c`; опустевшие секции не оставляем."""
+        if v is None:
+            chain, cur = [], d
+            for part in path[:-1]:
+                if not isinstance(cur.get(part), dict):
+                    return
+                chain.append((cur, part))
+                cur = cur[part]
+            cur.pop(path[-1], None)
+            for parent, part in reversed(chain):
+                if not parent[part]:
+                    parent.pop(part, None)
+            return
+        cur = d
+        for part in path[:-1]:
+            if not isinstance(cur.get(part), dict):
+                cur[part] = {}
+            cur = cur[part]
+        cur[path[-1]] = v
 
     def save_models(self, changes) -> tuple[int, dict]:
         """Применить {ключ: алиас|None}. Всё или ничего: любая ошибка/блокировка — файл не тронут.
@@ -740,16 +898,25 @@ class Data:
             return 422, {"error": f"{e}; панель файл не перезаписывает — исправьте или удалите его"}
         aliases = {m["alias"] for m in self.available_models(merged)}
         keys = {r["key"] for r in self.rows_spec(merged)}
+        # `agy models` небыстрая команда: список нужен только правкам ключей agy (модели duo/pair её не ждут)
+        families, why = self.agy_families() if any(k in AGY_KEYS for k in changes) else (None, "")
         todo: dict[str, str | None] = {}
         for k, v in changes.items():
-            if k not in keys:
+            if k in AGY_KEYS:
+                bad = self._check_agy_value(k, v, families, why)
+                if bad:
+                    return 400, {"error": bad}
+            elif k not in keys:
                 return 400, {"error": f"неизвестная настройка {k!r}"}
-            if v is not None and (not isinstance(v, str) or v not in aliases):
+            elif v is not None and (not isinstance(v, str) or v not in aliases):
                 return 400, {"error": f"{k}: модель {v!r} не из списка ({', '.join(sorted(aliases))})"}
             if self._get(user, k) != v:
                 todo[k] = v
         if not todo:
             return 200, {"changed": [], "message": "изменений нет"}
+        bad = self._check_agy_pairs(todo, tool, user, families)
+        if bad:
+            return 400, {"error": bad}
         hard, _soft = self.activity()
         blocked = {k: hard[k] for k in todo if hard.get(k)}
         if blocked:
@@ -757,16 +924,7 @@ class Data:
                          "locked": blocked}
         new = copy.deepcopy(user)
         for k, v in todo.items():
-            sect, sub = k.split(".", 1)
-            if v is None:
-                if isinstance(new.get(sect), dict):
-                    new[sect].pop(sub, None)
-                    if not new[sect]:
-                        new.pop(sect, None)                   # пустую секцию не оставляем
-            else:
-                if not isinstance(new.get(sect), dict):
-                    new[sect] = {}
-                new[sect][sub] = v
+            self._put(new, k.split("."), v)
         path = core._user_config_path()
         try:
             path.parent.mkdir(parents=True, exist_ok=True)

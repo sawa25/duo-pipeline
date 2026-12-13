@@ -411,7 +411,8 @@ def test_price_table_matching_and_cost():
     row = at.price_for(duo.DEFAULTS["expert"]["prices"], "claude-opus-5-5-thinking")
     assert row["in"] == 4.0
     assert at.price_for(duo.DEFAULTS["expert"]["prices"], "gemini-4-neon-low")["out"] == 15.0
-    assert at.price_for(duo.DEFAULTS["expert"]["prices"], "gemini-4-carbon-high") is None
+    assert at.price_for(duo.DEFAULTS["expert"]["prices"], "gemini-4-carbon-high")["out"] == 20.0
+    assert at.price_for(duo.DEFAULTS["expert"]["prices"], "gemini-4-hydrogen-high") is None   # строки нет — цена не угадывается
     assert at.cost_of({"in": 10**6, "out": 0, "cache_read": 0, "cache_write": 0}, row) == pytest.approx(4.0)
     assert at.cost_of({"in": 1, "out": 1, "cache_read": 1, "cache_write": 1}, None) is None
 

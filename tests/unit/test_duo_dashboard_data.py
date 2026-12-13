@@ -354,7 +354,41 @@ def test_expert_series_row_executor_budget_and_no_model_locks(env):
     add_series(repo, "x3", phase="impl", mode="expert", executor_model="gemini-4-neon-low", executor_model_source="config")
     assert {r["task"]: r for r in env.data.overview()["series"]}["x3"]["executor"]["differs"]
     assert locked_keys(env) == set()                                             # идущая expert-серия моделей claude не держит
-    assert env.data.used_keys({}, {}, "expert", {"executor_model": ""}, "running") == set()
+    # ключи режима — свои (`expert.<роль>.<поле>`): незакреплённый исполнитель держит и модель, и effort; у закреплённого
+    # серией slug модель свободна, а effort — только если уровень зашит в slug (`…-high`: конфиг на него не влияет);
+    # slug без уровня (GLM, Claude) получает effort флагом на каждом вызове — правка действует на живую серию
+    own = {f"expert.{r}.{f}" for r in ("executor", "reviewer") for f in ("model", "effort")}
+    assert env.data.used_keys({}, {}, "expert", {"executor_model": ""}, "running") == own
+    assert env.data.used_keys({}, {}, "expert", {"executor_model": "gemini-4-neon-high"}, "running") \
+        == own - {"expert.executor.model", "expert.executor.effort"}
+    assert env.data.used_keys({}, {}, "expert", {"executor_model": "claude-opus-5-5-thinking"}, "running") \
+        == own - {"expert.executor.model"}
+    # ключ, который серия берёт из СВОЕГО проектного слоя, правка машинного слоя не затрагивает
+    keys = env.data.used_keys({}, {"expert": {"reviewer": {"model": "X"}}}, "expert", {"executor_model": "z"}, "running")
+    assert "expert.reviewer.model" not in keys and "expert.reviewer.effort" in keys
+
+
+def test_gemini_series_row_has_its_own_budget_and_executor_comparison(env):
+    """Режим gemini — тот же транспорт agy, что у expert, но свои настройки: бюджет и исполнитель берутся из секции
+    `gemini`, а не expert; режим показывается как есть и моделей claude не блокирует."""
+    repo = add_project(env, project_layer={"expert": {"budget_usd": 50},
+                                           "gemini": {"budget_usd": 7, "executor": {"effort": "medium"}}})
+    ok = add_series(repo, "g1", phase="impl", mode="gemini", executor_model="gemini-4-neon-medium",
+                    executor_model_source="config")
+    add_series(repo, "g2", phase="impl", mode="gemini", executor_model="gemini-4-neon-high", executor_model_source="flag")
+    hold(env, ok)
+    rows = {r["task"]: r for r in env.data.overview()["series"]}
+    assert rows["g1"]["mode"] == "gemini" and not rows["g1"]["mode_inferred"]
+    assert rows["g1"]["budget_usd"] == 7.0                                       # gemini.budget_usd, а не expert.budget_usd
+    assert rows["g1"]["executor"] == {"alias": "gemini-4-neon-medium", "label": "gemini-4-neon-medium",
+                                      "source": "config", "configured": "Gemini 4 Neon",
+                                      "configured_label": "Gemini 4 Neon (medium)", "differs": False}
+    assert rows["g2"]["executor"]["differs"]                                     # slug high против настройки medium
+    assert dd.Data.series_mode({"mode": "gemini"}) == ("gemini", False)
+    assert dd.AGY_MODES == duo.AGY_MODES
+    assert locked_keys(env) == set()                                             # идущая gemini-серия моделей claude не держит
+    assert env.data.used_keys({}, {}, "gemini", {"executor_model": "gemini-4-neon-high"}, "running") == {
+        "gemini.reviewer.model", "gemini.reviewer.effort"}                       # исполнитель закреплён со встроенным уровнем
 
 
 def test_series_detail_has_log_tail_roles_and_verdicts(env):
@@ -514,6 +548,9 @@ def test_modes_view_lists_who_is_on_which_model(env):
     assert modes["duo"][1]["label"] == "glm-5.3 (sonnet)" and modes["pair"][1]["effort"] == "high"
     assert [(e["role"], e["label"], e["effort"]) for e in modes["expert"]] == [
         ("исполнитель (agy)", "Gemini 4 Neon", "high"), ("проверяющий expert (agy)", "Claude Opus 5.5", "medium")]
+    assert [(e["role"], e["key"], e["label"], e["effort"]) for e in modes["gemini"]] == [
+        ("исполнитель (agy)", "gemini.executor.model", "Gemini 4 Neon", "high"),
+        ("проверяющий carbon (agy)", "gemini.reviewer.model", "Gemini 4 Carbon", "high")]
 
 
 # --- сохранение --------------------------------------------------------------------------------------------------------

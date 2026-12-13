@@ -513,9 +513,9 @@ def test_config_validation_of_quota_section():
 
 
 def test_tool_defaults_and_config_json_carry_the_quota_section():
-    d = duo.DEFAULTS["dashboard"]["quota"]
+    d = {k: v for k, v in duo.DEFAULTS["dashboard"]["quota"].items() if k != "agy"}   # `agy` — плашки Antigravity (свой тест)
     assert d == {"enabled": True, "chrome_port": 9223, "refresh_sec": 60, "timeout_sec": 8, "timezone": "Europe/Moscow"}
     assert {k: v for k, v in dq.DEFAULTS.items() if k != "chrome_port"} == {k: v for k, v in d.items() if k != "chrome_port"}
     shipped = json.loads((Path(__file__).resolve().parent.parent.parent / "config.json").read_text("utf-8"))
     q = shipped["dashboard"]["quota"]
-    assert {k: v for k, v in q.items() if not k.startswith("_")} == d
+    assert {k: v for k, v in q.items() if not k.startswith("_") and k != "agy"} == d

@@ -213,7 +213,7 @@ def _reset_locked(args, P: dict, task: str) -> int:
     print(f"OK: reset выполнен. Перенесено объектов: {moved}"
           + (f" → {backup}" if backup else "")
           + ("; worktree и ветка сняты" if (has_wt or has_branch) else ""))
-    pin = f" --mode {st['mode']}" if st.get("mode") in ("duo", "pair") else ""
+    pin = f" --mode {st['mode']}" if st.get("mode") in ("duo", "pair", "expert", "gemini", "pair2") else ""
     pin += " --worktree" if st.get("isolation") == "worktree" else ""
     print(f"Дальше: duo init --task {task}{pin}   (прежние пины режима/изоляции — {pin.strip() or 'не было'}), затем run")
     return 0

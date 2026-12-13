@@ -1,16 +1,21 @@
-"""Транспорт Antigravity CLI (`agy`) для режима expert.
+"""Транспорт Antigravity CLI (`agy`) для режимов expert, gemini и pair2.
 
 Режим expert (`run --mode expert`): исполнитель и проверяющий — модели из подписки Antigravity
 (по умолчанию Gemini 4 Neon и Claude Opus 5.5), обе вызываются ОДНИМ CLI — `agy -p … --output-format
-stream-json`. Весь серийный цикл (план → ревью → код → ревью) идёт через него; claude CLI не вызывается.
+stream-json`. Режим gemini (`run --mode gemini`) — тот же транспорт, модели Gemini 4 Neon (исполнитель) и
+Gemini 4 Carbon (проверяющий); режим pair2 (`run --mode pair2`) — исполнитель GLM 5.3 и проверяющий Gemini 4 Neon
+(GLM — модели z.ai, которые на машине добавляет обёртка CLI; см. docs/PROJECT-SETUP.md, «GLM под agy»).
+`AgyClient(core, cfg, mode)` берёт из конфига секцию с именем режима.
+Весь серийный цикл (план → ревью → код → ревью) идёт через CLI; claude CLI не вызывается.
 
 `AgyClient` повторяет контракт `ClaudeGlm` (оркестратор и DuoReviewer не знают, какой транспорт под
 ними): `call(...) -> (text, session_id, cost)`, `reset_call_stats/take_call_stats` (guard пустого ревью),
 `take_call_meta` (классификатор неполного отчёта), `usage_log` (журнал вызовов `_usage.jsonl` для дашборда).
 
 Отличия от claude CLI, на которые рассчитан код (подтверждено живыми пробами agy 1.5.30, 13.12.2026):
-  * `agy` не отдаёт цену — только токены; цена считается по таблице `expert.prices` (прайс API: это
-    ориентир, а не расход подписки; бюджет серии в expert по умолчанию не ограничивает);
+  * `agy` не отдаёт цену — только токены; цена считается по таблице `expert.prices` — общему справочнику
+    цен (у gemini/pair2 перед ним ставятся `<режим>.prices`); это прайс API — ориентир, а не расход подписки;
+    бюджет серии по умолчанию не ограничивает;
   * счётчики `result.usage` / `result.duration_seconds` / `num_turns` при `--conversation` НАКОПИТЕЛЬНЫЕ
     за всю беседу (так сказано и в документации stream-json). Токены вызова — сумма `usage` шагов этого
     вызова (на resume события приходят только для новых шагов); `result.usage` — запасной путь;
@@ -59,7 +64,9 @@ SLUG_RE = re.compile(r"[a-z0-9][a-z0-9._-]*")
 ENV_ERROR_RE = re.compile(
     r"authentication required|not authenticated|not logged in|(?:please|must) (?:log ?in|sign in)|login required"
     r"|invalid model selection|unknown setting|invalid setting|settings error|flag provided but not defined"
-    r"|unknown flag|unknown shorthand flag|--settings:", re.IGNORECASE)
+    r"|unknown flag|unknown shorthand flag|--settings:"
+    # метка ошибок настройки локального моста сторонних моделей (нет ключа, чужой токен, запрещённый upstream)
+    r"|bridge configuration error", re.IGNORECASE)
 # похоже на исчерпание квоты — тогда сверяемся с `agy usage --json`, а не гадаем по тексту
 QUOTA_HINT_RE = re.compile(r"quota|exhaust|rate.?limit|usage limit|\b429\b|credits|too many requests", re.IGNORECASE)
 # служебные инструменты агента (планирование, сообщения, подагенты): это не чтение репозитория и в счётчик
@@ -95,6 +102,23 @@ def norm(s) -> str:
 
 def tokens(s) -> set[str]:
     return {t for t in re.split(r"[^a-z0-9]+", str(s or "").lower()) if t}
+
+
+# метки режима рассуждений в имени модели: слот одной и той же модели, а не другая модель
+MODE_TOKENS = EFFORT_TOKENS | {"thinking"}
+
+
+def base_tokens(s) -> list[str]:
+    """Токены имени модели по порядку, без уровней рассуждений: `gemini-4-neon-high` и «Gemini 4 Neon (High)» →
+    [gemini, 4, neon]; `glm-5.3-flash` → [glm, 5, 3, flash]."""
+    return [t for t in re.split(r"[^a-z0-9]+", str(s or "").lower()) if t and t not in MODE_TOKENS]
+
+
+def same_model_name(a, b) -> bool:
+    """Два имени — одна и та же модель (с точностью до уровня рассуждений и написания). Подстрока НЕ годится:
+    `glm-5.3` входит в `glm-5.3-flash`, а это разные модели (и разные цены/лимиты)."""
+    ta, tb = base_tokens(a), base_tokens(b)
+    return bool(ta) and ta == tb
 
 
 def parse_models(text: str) -> list[dict]:
@@ -312,13 +336,14 @@ def parse_usage(stdout: str) -> list[dict] | None:
 
 
 class AgyClient:
-    """Транспорт режима expert: см. docstring модуля. Потокобезопасен так же, как ClaudeGlm
+    """Транспорт режимов на agy (expert | gemini | pair2): см. docstring модуля. Потокобезопасен так же, как ClaudeGlm
     (статистика вызова — в threading.local, общие множества и кэши — под замками)."""
 
-    def __init__(self, core, cfg: dict):
+    def __init__(self, core, cfg: dict, mode: str = "expert"):
         self.core = core
         self.cfg = cfg
-        self.exp = core.expert_cfg(cfg)
+        self.mode = mode if mode in core.AGY_MODES else "expert"   # expert | gemini | pair2: имя секции конфига (модели, цены)
+        self.exp = core.expert_cfg(cfg, self.mode)
         self.usage_log: Path | None = None
         self._tls = threading.local()
         self._usage_warned = False
@@ -414,7 +439,7 @@ class AgyClient:
         if entry is None:
             avail = ", ".join(m["slug"] for m in models[:12])
             raise self.core.EnvironmentProblem(
-                f"модель {name!r} (expert.{'executor' if side == 'executor' else 'reviewer'}.model) не найдена в "
+                f"модель {name!r} ({self.mode}.{'executor' if side == 'executor' else 'reviewer'}.model) не найдена в "
                 f"`agy models`; доступны: {avail}{', …' if len(models) > 12 else ''}")
         return {"slug": entry["slug"], "display": entry["display"], "effort": effort, "level": slug_effort(entry),
                 "candidates": [c["slug"] for c in cands]}
@@ -437,7 +462,7 @@ class AgyClient:
 
     def _same_model(self, seen: str, want: str) -> bool:
         a, b = norm(seen), norm(want)
-        if not a or not b or a == b or a in b or b in a:
+        if not a or not b or a == b or same_model_name(seen, want):
             return True
         for m in self._models or []:
             names = {norm(m["slug"]), norm(m["display"])}
@@ -467,15 +492,16 @@ class AgyClient:
                 return g
         return None
 
-    def quota_lines(self) -> list[str]:
-        """Строки для журнала предполёта: остатки по группам обеих ролей; пусто — квота недоступна."""
+    def quota_lines(self, executor_want: str = "") -> list[str]:
+        """Строки для журнала предполёта: остатки по группам обеих ролей (исполнитель — по `executor_want`: закреплённый
+        slug или флаг `--executor-model`, как в preflight); пусто — квота недоступна."""
         groups = self.usage_snapshot()
         if not groups:
             return []
         lines, seen = [], set()
         for side in ("executor", "reviewer"):
             try:
-                r = self.resolve(side)
+                r = self.resolve(side, executor_want if side == "executor" else "")
             except self.core.EnvironmentProblem:
                 continue
             g = self.quota_group(groups, r["display"], r["slug"])
@@ -495,6 +521,11 @@ class AgyClient:
         """Ошибка вызова похожа на квоту → сверка с `agy usage --json`: исчерпанное окно группы модели даёт текст
         «API Error: 429 usage limit reached … reset at <ISO>» (его разбирает классификатор пайплайна); иначе None."""
         if not QUOTA_HINT_RE.search(err or ""):
+            return None
+        if slug.lower().startswith("glm-"):
+            # модели z.ai вне подписки Antigravity: в `agy usage` у них группы нет (зря гонять CLI с его
+            # предполётом), а исчерпание квоты провайдер сообщает прямо в тексте ошибки (код 1308) — его разбирает
+            # классификатор пайплайна
             return None
         groups = self.usage_snapshot()
         display = next((m["display"] for m in (self._models or []) if m["slug"] == slug), "")
@@ -869,7 +900,7 @@ class AgyClient:
         if cost is None:
             cost = 0.0
             self._warn_once(f"price:{slug}",
-                            f"    expert.prices: для {slug} нет строки таблицы цен — токены считаются, цена = $0 "
+                            f"    {self.mode}.prices: для {slug} нет строки таблицы цен — токены считаются, цена = $0 "
                             f"(добавь строку с match, входящим в имя модели)")
         started = float(run.get("started") or time.time())
         wall_ms = int((float(run.get("ended") or time.time()) - started) * 1000)
