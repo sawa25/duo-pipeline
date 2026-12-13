@@ -334,6 +334,29 @@ def test_models_lists_unfinished_series_pinned_to_another_executor(env):
     assert "--executor-model" in rows["models.executor"]["note"] and "--executor-model" in rows["solo.model"]["note"]
 
 
+def test_expert_series_row_executor_budget_and_no_model_locks(env):
+    """Режим expert (agy): режим показывается как есть, исполнитель — slug из `agy models` против имени в
+    настройке (без регистра и разделителей), бюджет без лимита не рисуется, claude-настройки серию не блокируют."""
+    repo = add_project(env)
+    ok = add_series(repo, "x1", phase="impl", mode="expert", executor_model="gemini-4-neon-high",
+                    executor_model_source="config")
+    add_series(repo, "x2", phase="done", mode="expert", executor_model="gemini-4-carbon-high",
+               executor_model_source="flag")
+    hold(env, ok)
+    rows = {r["task"]: r for r in env.data.overview()["series"]}
+    assert rows["x1"]["mode"] == "expert" and not rows["x1"]["mode_inferred"]
+    assert rows["x1"]["budget_usd"] == 0.0                                       # expert.budget_usd = null — без лимита
+    assert rows["x1"]["executor"] == {"alias": "gemini-4-neon-high", "label": "gemini-4-neon-high",
+                                      "source": "config", "configured": "Gemini 4 Neon",
+                                      "configured_label": "Gemini 4 Neon (high)", "differs": False}
+    assert rows["x2"]["executor"]["differs"] and rows["x2"]["executor"]["source"] == "flag"
+    # уровень зашит в slug: настройка expert.executor.effort после старта серии на неё не влияет — расхождение видно
+    add_series(repo, "x3", phase="impl", mode="expert", executor_model="gemini-4-neon-low", executor_model_source="config")
+    assert {r["task"]: r for r in env.data.overview()["series"]}["x3"]["executor"]["differs"]
+    assert locked_keys(env) == set()                                             # идущая expert-серия моделей claude не держит
+    assert env.data.used_keys({}, {}, "expert", {"executor_model": ""}, "running") == set()
+
+
 def test_series_detail_has_log_tail_roles_and_verdicts(env):
     repo = add_project(env)
     log = "\n".join(f"[10:{i:02d}:00] строка {i}" for i in range(40)) + "\n"
@@ -489,6 +512,8 @@ def test_modes_view_lists_who_is_on_which_model(env):
     assert [e["role"] for e in modes["duo"]] == ["исполнитель", "Сократ-2: план", "Фейнман-2: план",
                                                  "Торвальдс-2: код", "Медоуз-2: код", "председатель"]
     assert modes["duo"][1]["label"] == "glm-5.3 (sonnet)" and modes["pair"][1]["effort"] == "high"
+    assert [(e["role"], e["label"], e["effort"]) for e in modes["expert"]] == [
+        ("исполнитель (agy)", "Gemini 4 Neon", "high"), ("проверяющий expert (agy)", "Claude Opus 5.5", "medium")]
 
 
 # --- сохранение --------------------------------------------------------------------------------------------------------

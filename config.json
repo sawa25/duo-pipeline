@@ -36,6 +36,29 @@
     "reviewer_impl": "torvalds2",
     "_comment": "режим pair (run --mode pair): исполнитель + ОДИН проверяющий, без дуэта и председателя; ревьюер плана и ревьюер кода — разные персоны (council-<имя>.md в council_agents_dir). feynman2 — исполним ли план буквально, сходятся ли числа; torvalds2 — делает ли код буквально то, что обещали план/эрраты/отчёт. Меняются правкой имён здесь"
   },
+  "expert": {
+    "agy": {
+      "command": "agy",
+      "executor_args": ["--dangerously-skip-permissions"],
+      "executor_deny": [],
+      "reviewer_access": "files",
+      "reviewer_deny": [],
+      "reviewer_args": [],
+      "idle_min_sec": 600,
+      "models_timeout_sec": 60,
+      "usage_timeout_sec": 20,
+      "verify_model": "warn",
+      "brain_dir": "~/.gemini/antigravity-cli/brain"
+    },
+    "executor": {"model": "Gemini 4 Neon", "effort": "high"},
+    "reviewer": {"name": "expert", "model": "Claude Opus 5.5", "effort": "medium", "persona_file": ""},
+    "prices": [
+      {"match": "gemini4neon", "in": 3.0, "out": 15.0, "cache_read": 0.15},
+      {"match": "claudeopus55", "in": 4.0, "out": 20.0, "cache_read": 0.20}
+    ],
+    "budget_usd": null,
+    "_comment": "режим expert (run --mode expert): исполнитель и ОДИН проверяющий — модели Antigravity CLI (agy), весь цикл идёт через него; claude CLI не вызывается. model — имя или фрагмент из `agy models` (или точный slug); у Gemini и Claude уровень зашит в slug (выбирается slug с нужным effort, нет такого — ближайший), для slug без уровня передаётся --effort. agy.command — имя/путь CLI: обёртку конкретной машины задавай в МАШИННОМ слое (~/.config/duo-pipeline/config.json), не здесь. ПРАВА: исполнитель идёт с executor_args (по умолчанию без запросов разрешений), а запреты верхнего executor_deny (синтаксис claude: Bash(git push:*), Read(./.env), Edit(dir/**)) и agy.executor_deny (нативные command(...)/read_file(...)/write_file(...)/read_url(...)) уходят в --settings permissions.deny — проверено живой пробой, deny действует и при --dangerously-skip-permissions. Проверяющий: reviewer_access = files (по умолчанию: только чтение файлов по пути; команды, запись, веб, mcp запрещены правилами) | shell (ещё и команды чтения; мутации закрыты эвристикой по началу строки, второй контур — git-снимок до/после ревью) | none (оркестратор права не ограничивает); reviewer_deny — доп. нативные правила; `--mode plan` не используется (дописывает системную команду /plan). idle_min_sec — нижняя граница отсечки по тишине (agy думает молча); при отсечке убивается всё дерево процессов. verify_model: off|warn|strict — сверка init.model с запрошенной. usage_timeout_sec — `agy usage --json` (квота подписки: остатки в журнале предполёта, исчерпание → остановка с временем сброса). brain_dir — каталог бесед agy для `duo audit`. prices — USD за 1 млн токенов (match: фрагмент имени без регистра и разделителей): agy цену не отдаёт, это прайс API — ориентир, не расход подписки. budget_usd: null — бюджет не ограничивает (порядок расхода наблюдается), число > 0 — лимит серии. Роль проверяющего — personas/expert.md (persona_file — свой файл). docs/CHEATSHEET-CONTROL.md, «Режим expert»"
+  },
   "parallel": {
     "shared_ok": [],
     "sync_base_at_impl": true,

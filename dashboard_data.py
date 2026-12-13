@@ -334,7 +334,7 @@ class Data:
     @staticmethod
     def series_mode(st: dict) -> tuple[str, bool]:
         mode = st.get("mode")
-        if mode in ("solo", "pair", "duo"):
+        if mode in ("solo", "pair", "duo", "expert"):
             return mode, False
         return ("solo" if st.get("phase") == "solo" else "duo"), True
 
@@ -369,6 +369,20 @@ class Data:
         alias = str(st.get("executor_model") or "")
         if not alias:
             return None
+        if mode == "expert":
+            # expert: закреплён slug из `agy models`, настройка — имя/фрагмент («Gemini 4 Neon»): сравниваем без
+            # регистра и разделителей; профиль claude и его подписи к agy не относятся
+            ex_cfg = self.core.expert_cfg(cfg_p)["executor"]
+            configured = str(ex_cfg["model"] or "")
+            want_eff = str(ex_cfg.get("effort") or "")
+            a, c = re.sub(r"[^a-z0-9]+", "", alias.lower()), re.sub(r"[^a-z0-9]+", "", configured.lower())
+            # у моделей agy уровень рассуждений зашит в slug: смена expert.executor.effort после старта серии на
+            # закреплённый slug не влияет — это расхождение тоже показываем
+            m = re.search(r"(?:^|[^a-z0-9])(xhigh|high|medium|low|max)(?:$|[^a-z0-9])", alias.lower())
+            effort_differs = bool(m and want_eff and m.group(1) != want_eff)
+            return {"alias": alias, "label": alias, "source": str(st.get("executor_model_source") or ""),
+                    "configured": configured, "configured_label": f"{configured} ({want_eff})" if want_eff else configured,
+                    "differs": (bool(c) and c not in a) or effort_differs}
         if mode == "solo":
             configured = str((cfg_p.get("solo") or {}).get("model") or cfg_p.get("model") or "")
         else:
@@ -389,7 +403,11 @@ class Data:
         mode, inferred = self.series_mode(st)
         led = ledger_summary(td / "transcripts" / self.core.USAGE_LOG_NAME)
         spent = float(st.get("spent_usd") or 0.0)
-        limit = float(cfg_p.get("limits", {}).get("budget_usd", 0) or 0) + float(st.get("budget_extra_usd") or 0.0)
+        if mode == "expert":                             # expert.budget_usd = null — без лимита (0 — «не показывать»)
+            base = self.core.expert_cfg(cfg_p).get("budget_usd")
+            limit = (float(base) + float(st.get("budget_extra_usd") or 0.0)) if base else 0.0
+        else:
+            limit = float(cfg_p.get("limits", {}).get("budget_usd", 0) or 0) + float(st.get("budget_extra_usd") or 0.0)
         legacy = [] if led and led["calls"] else parse_models_log(log_path)
         coverage = None
         if led and spent > 0:
@@ -542,7 +560,7 @@ class Data:
                 keys.add("models.reviewer")                      # персонаж берёт модель из общего ключа
         if mode == "duo" and "chairman" not in own:
             keys.add("models.chairman")
-        if kind in ("running", "starting", "dead") and not st.get("executor_model"):
+        if mode != "expert" and kind in ("running", "starting", "dead") and not st.get("executor_model"):
             ownk = "solo.model" if mode == "solo" else "models.executor"
             sect = layer.get("solo") if mode == "solo" else own
             sub = "model" if mode == "solo" else "executor"
@@ -691,6 +709,15 @@ class Data:
                 out[mode].append(ent(f"{self.persona_label(persona)}: {ph}", core.role_model(merged, "reviewer", persona),
                                      f"models.{persona}"))
         out["duo"].append(ent("председатель", core.role_model(merged, "chairman"), "models.chairman"))
+        # expert идёт через agy: модели — имена из `agy models`, а не алиасы профиля claude; здесь только для чтения
+        # (правится секция expert конфига — docs/CHEATSHEET-CONTROL.md, «Режим expert»)
+        ex = core.expert_cfg(merged)
+        out["expert"] = [
+            {"role": "исполнитель (agy)", "key": "expert.executor.model", "alias": "",
+             "label": str(ex["executor"].get("model") or "—"), "effort": str(ex["executor"].get("effort") or "")},
+            {"role": f"проверяющий {ex['reviewer'].get('name') or 'expert'} (agy)", "key": "expert.reviewer.model",
+             "alias": "", "label": str(ex["reviewer"].get("model") or "—"),
+             "effort": str(ex["reviewer"].get("effort") or "")}]
         return out
 
     # ----- сохранение --------------------------------------------------------------------------------------

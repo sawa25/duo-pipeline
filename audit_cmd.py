@@ -1,4 +1,4 @@
-"""`duo audit` — read-only аудит действий исполнителя по журналу его сессии claude CLI.
+"""`duo audit` — read-only аудит действий исполнителя по журналу его сессии (claude CLI; в режиме expert — agy).
 
 Зачем (полевой отчёт 20.11.2026, Н25): `pipeline/<task>/transcripts/*.md` хранят только промпт и финальную
 реплику; какие инструменты вызывал исполнитель (Bash, Read, Write…), видно лишь в полном журнале
@@ -10,6 +10,11 @@
 Что команда НЕ делает: не блокирует исполнение (для этого — `executor_deny`, технические запреты CLI),
 не меняет `state.json`, не копирует сессии без явного `--archive` (в журнале сессии лежат РЕЗУЛЬТАТЫ
 инструментов — содержимое прочитанных файлов и вывод команд, включая секреты).
+
+Режим expert (исполнитель — модель Antigravity CLI): журнал беседы — `<brain_dir>/<conversation_id>/
+.system_generated/logs/transcript_full.jsonl` (`expert.agy.brain_dir`, по умолчанию `~/.gemini/antigravity-cli/brain`),
+вызовы инструментов agy приводятся к тем же правилам: `run_command`→Bash, `read_file`→Read, `write_file`/`edit_file`→
+запись. Запрещает исполнение не аудит, а `executor_deny` (переводится в `--settings … permissions.deny`).
 
 Коды выхода: 0 — нарушений нет (или правил нет — тогда только счётчики); 1 — есть нарушения;
 2 — проверить нельзя (нет state/сессии, битые правила): «не нашли журнал» НЕ значит «чисто».
@@ -46,6 +51,68 @@ def session_ids(state: dict) -> list[str]:
         if isinstance(sid, str) and sid and sid not in out:
             out.append(sid)
     return out
+
+
+AGY_BRAIN_DEFAULT = "~/.gemini/antigravity-cli/brain"
+AGY_TOOLS = {"run_command": ("Bash", "CommandLine", "command"), "read_file": ("Read", "Path", "file_path"),
+             "write_file": ("Write", "Path", "file_path"), "edit_file": ("Edit", "Path", "file_path")}
+
+
+def find_agy_session_files(brain_dir: Path, ids: list[str]) -> tuple[list[tuple[str, Path]], list[str]]:
+    """Беседы agy исполнителя серии: `<brain_dir>/<id>/.system_generated/logs/transcript_full.jsonl`."""
+    found: list[tuple[str, Path]] = []
+    missing: list[str] = []
+    for sid in ids:
+        f = Path(brain_dir) / sid / ".system_generated" / "logs" / "transcript_full.jsonl"
+        if f.is_file():
+            found.append((sid, f))
+        else:
+            missing.append(sid)
+    return found, missing
+
+
+def _agy_events(path: Path, sid: str):
+    """Вызовы инструментов из журнала agy в виде (uid, имя для вывода, имя правила, input как у claude, время)."""
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            calls = ev.get("tool_calls") if isinstance(ev, dict) else None
+            if not isinstance(calls, list):
+                continue
+            for i, tc in enumerate(calls):
+                if not isinstance(tc, dict):
+                    continue
+                name = str(tc.get("name") or "?")
+                args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                rule_name, src_key, dst_key = AGY_TOOLS.get(name, (name, "", ""))
+                inp: dict = {dst_key: args.get(src_key)} if dst_key else dict(args)
+                if name == "write_file":
+                    inp["content"] = args.get("Content")
+                elif name == "edit_file":
+                    inp["new_string"] = args.get("Replacement")
+                yield f"{sid}:{ev.get('step_index')}:{i}", name, rule_name, inp, ev.get("created_at")
+
+
+def _claude_events(path: Path, sid: str):
+    """Вызовы инструментов из журнала сессии claude CLI в том же виде."""
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            msg = ev.get("message") if isinstance(ev, dict) else None
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if not isinstance(content, list):
+                continue
+            for b in content:
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    name = str(b.get("name") or "?")
+                    yield (str(b.get("id") or ""), name, name,
+                           b.get("input") if isinstance(b.get("input"), dict) else {}, ev.get("timestamp"))
 
 
 def find_session_files(config_dir: Path, ids: list[str]) -> tuple[list[tuple[str, Path]], list[str]]:
@@ -142,63 +209,49 @@ def _written_text(name: str, inp: dict) -> str:
     return str(inp.get("new_string") or "")
 
 
-def audit_files(files: list[tuple[str, Path]], rules: dict, root: Path) -> dict:
+def audit_files(files: list[tuple[str, Path]], rules: dict, root: Path, agy: bool = False) -> dict:
     """Разбор журналов сессий. Дедуп по `tool_use.id`: возобновлённая сессия может нести историю прежней,
     и одни и те же вызовы не должны считаться дважды. Ловушка отчёта: сканировать надо ИСПОЛНЯЕМОЕ (Bash,
-    пути Read, тела .py/.sh), а не все Write/Edit — исполнитель пишет в отчётах «прямого adb не было»."""
+    пути Read, тела .py/.sh), а не все Write/Edit — исполнитель пишет в отчётах «прямого adb не было».
+    `agy=True` — журналы Antigravity CLI (режим expert), вызовы приводятся к тем же правилам."""
     tools: dict[str, int] = {}
     findings: list[dict] = []
     seen: set[str] = set()
     for sid, path in files:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                try:
-                    ev = json.loads(line)
-                except ValueError:
-                    continue
-                msg = ev.get("message") if isinstance(ev, dict) else None
-                content = msg.get("content") if isinstance(msg, dict) else None
-                if not isinstance(content, list):
-                    continue
-                for b in content:
-                    if not (isinstance(b, dict) and b.get("type") == "tool_use"):
-                        continue
-                    uid = str(b.get("id") or "")
-                    if uid and uid in seen:
-                        continue
-                    seen.add(uid)
-                    name = str(b.get("name") or "?")
-                    inp = b.get("input") if isinstance(b.get("input"), dict) else {}
-                    tools[name] = tools.get(name, 0) + 1
-                    t = _local_time(ev.get("timestamp"))
+        events = _agy_events(path, sid) if agy else _claude_events(path, sid)
+        for uid, shown, name, inp, ts in events:
+            if uid and uid in seen:
+                continue
+            seen.add(uid)
+            tools[shown] = tools.get(shown, 0) + 1
+            t = _local_time(ts)
 
-                    def hit(kind: str, rule: str, subject: str, _t=t, _name=name, _sid=sid) -> None:
-                        findings.append({"kind": kind, "rule": rule, "tool": _name, "time": _t,
-                                         "session": _sid,
-                                         # многострочные heredoc-команды — в одну строку вывода
-                                         "subject": " ".join(subject.split())[:PREVIEW]})
+            def hit(kind: str, rule: str, subject: str, _t=t, _name=shown, _sid=sid) -> None:
+                findings.append({"kind": kind, "rule": rule, "tool": _name, "time": _t, "session": _sid,
+                                 # многострочные heredoc-команды — в одну строку вывода
+                                 "subject": " ".join(subject.split())[:PREVIEW]})
 
-                    if name == "Bash":
-                        cmd = str(inp.get("command") or "")
-                        for rx in rules["deny_bash"]:
-                            if rx.search(cmd):
-                                hit("bash", rx.pattern, cmd)
-                    elif name == "Read":
-                        fp = str(inp.get("file_path") or "")
-                        for rx in rules["deny_read"]:
-                            if rx.search(fp):
-                                hit("read", rx.pattern, fp)
-                    elif name in WRITE_TOOLS:
-                        fp = str(inp.get(WRITE_TOOLS[name]) or "")
-                        if rules.get("zone_active", bool(rules["write_zones"])) and fp:
-                            why = _zone_verdict(fp, root, rules["write_zones"], rules.get("plan_zone") or ())
-                            if why:
-                                hit("write", why, fp)
-                        if rules["deny_script"] and fp.endswith(SCRIPT_EXT):
-                            body = _written_text(name, inp)
-                            for rx in rules["deny_script"]:
-                                if rx.search(body):
-                                    hit("script", rx.pattern, fp)
+            if name == "Bash":
+                cmd = str(inp.get("command") or "")
+                for rx in rules["deny_bash"]:
+                    if rx.search(cmd):
+                        hit("bash", rx.pattern, cmd)
+            elif name == "Read":
+                fp = str(inp.get("file_path") or "")
+                for rx in rules["deny_read"]:
+                    if rx.search(fp):
+                        hit("read", rx.pattern, fp)
+            elif name in WRITE_TOOLS:
+                fp = str(inp.get(WRITE_TOOLS[name]) or "")
+                if rules.get("zone_active", bool(rules["write_zones"])) and fp:
+                    why = _zone_verdict(fp, root, rules["write_zones"], rules.get("plan_zone") or ())
+                    if why:
+                        hit("write", why, fp)
+                if rules["deny_script"] and fp.endswith(SCRIPT_EXT):
+                    body = _written_text(name, inp)
+                    for rx in rules["deny_script"]:
+                        if rx.search(body):
+                            hit("script", rx.pattern, fp)
     return {"tools": tools, "findings": findings, "events": sum(tools.values())}
 
 
@@ -241,14 +294,22 @@ def cmd_audit(cfg: dict, args, task_dir: Path, work_root: Path, state: dict,
     counts["write_zones"] += len(rules["plan_zone"])
     checked = any(counts.values()) or rules["zone_active"]
     ids = session_ids(state)
-    files, missing = find_session_files(Path(cfg["claude_config_dir"]), ids)
+    agy = state.get("mode") == "expert"
+    if agy:
+        brain = Path(os.path.expanduser(str(((cfg.get("expert") or {}).get("agy") or {}).get("brain_dir")
+                                            or AGY_BRAIN_DEFAULT)))
+        files, missing = find_agy_session_files(brain, ids)
+        where = f"{brain}/<id>/.system_generated/logs/"
+    else:
+        files, missing = find_session_files(Path(cfg["claude_config_dir"]), ids)
+        where = f"{cfg['claude_config_dir']}/projects/"
     if not files:
         why = ("в state.json нет id сессии исполнителя (серия ещё не вызывала исполнителя)" if not ids else
-               f"журналы сессий не найдены в {cfg['claude_config_dir']}/projects/ (id: {', '.join(ids)}); "
-               f"claude CLI чистит старые сессии — «журнала нет» НЕ означает «нарушений нет»")
+               f"журналы сессий не найдены в {where} (id: {', '.join(ids)}); "
+               f"CLI чистит старые сессии — «журнала нет» НЕ означает «нарушений нет»")
         return finish({"task": task, "rc": 2, "error": why, "missing": missing}, [f"аудит невозможен: {why}"])
 
-    res = audit_files(files, rules, work_root)
+    res = audit_files(files, rules, work_root, agy=agy)
     findings = res["findings"]
     archived: list[str] = []
     if getattr(args, "archive", False):

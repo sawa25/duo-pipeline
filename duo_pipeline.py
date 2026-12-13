@@ -162,6 +162,49 @@ DEFAULTS = {
         "reviewer_plan": "feynman2",
         "reviewer_impl": "torvalds2",
     },
+    # режим expert (`run --mode expert`): исполнитель и ОДИН проверяющий — модели Antigravity CLI (`agy`);
+    # весь цикл серии идёт через него, claude CLI не вызывается (agy_transport.py). Модель — имя или
+    # фрагмент из `agy models` («Gemini 4 Neon», «Claude Opus 5.5») либо точный slug; slug исполнителя
+    # закрепляется в state. effort: low|medium|high|xhigh|max, "" — дефолт CLI; у моделей agy уровень
+    # зашит в slug (выбирается slug с нужным уровнем, нет такого — ближайший), для slug без уровня
+    # передаётся флагом. Проверяющий — одна роль на фазы plan и impl (personas/expert.md,
+    # `reviewer.persona_file` — свой файл роли).
+    "expert": {
+        "agy": {
+            "command": "agy",               # имя/путь CLI (обёртку конкретной машины — в машинный слой конфига)
+            # права исполнителя: правит дерево без запросов разрешений; запреты `executor_deny` переводятся в
+            # `--settings … permissions.deny` (agy_transport.translate_deny), `executor_deny` ниже — то же в нативном
+            # синтаксисе agy (`command(git push)`, `read_file(/abs/.env)`, `write_file(/abs/dir)`)
+            "executor_args": ["--dangerously-skip-permissions"],
+            "executor_deny": [],
+            # права проверяющего задаются `--settings` (только этой сессии): toolPermission=always-proceed + deny.
+            #   files (по умолчанию) — только чтение файлов по пути: запрещены команды, запись, веб, mcp. Жёсткий
+            #                          контракт на уровне CLI; поиска по коду и листинга каталогов у agy нет;
+            #   shell                — ещё и shell-команды (rg/cat/git diff), но мутирующие команды закрыты лишь
+            #                          эвристикой по началу строки (обходится `find -delete`, `>`, интерпретаторами);
+            #                          возврат правок — git-снимок до/после ревью;
+            #   none                 — оркестратор права не ограничивает (всё в reviewer_args/настройках agy).
+            # `--mode plan` не используется: он дописывает к промпту системную команду /plan (проба agy 1.5.30).
+            "reviewer_access": "files",
+            "reviewer_deny": [],            # дополнительные нативные правила deny проверяющего
+            "reviewer_args": [],            # доп. аргументы agy для проверяющего
+            "idle_min_sec": 600,            # нижняя граница отсечки по тишине (итог — max(она, timeouts.*_sec))
+            "models_timeout_sec": 60,       # `agy models` при разрешении модели
+            "usage_timeout_sec": 20,        # `agy usage --json` (квота подписки)
+            "verify_model": "warn",         # init.model ≠ запрошенной: off | warn | strict (остановить вызов)
+            # каталог бесед agy (для `duo audit` исполнителя): <brain_dir>/<conversation_id>/.system_generated/logs/
+            "brain_dir": "~/.gemini/antigravity-cli/brain",
+        },
+        "executor": {"model": "Gemini 4 Neon", "effort": "high"},
+        "reviewer": {"name": "expert", "model": "Claude Opus 5.5", "effort": "medium", "persona_file": ""},
+        # цена вызова = токены × таблица (USD за 1 млн токенов; match — фрагмент имени модели без
+        # регистра и разделителей). agy цену не отдаёт; это прайс API — ориентир, не расход подписки
+        "prices": [
+            {"match": "gemini4neon", "in": 3.0, "out": 15.0, "cache_read": 0.15},
+            {"match": "claudeopus55", "in": 4.0, "out": 20.0, "cache_read": 0.20},
+        ],
+        "budget_usd": None,                 # None — бюджет не ограничивает (наблюдаем порядок расхода)
+    },
     # параллельные серии (git.isolation=worktree): защита от пересечения зон записи
     "parallel": {
         "shared_ok": [],                # globs «горячих» файлов, пересечение по которым не блокирует
@@ -324,6 +367,20 @@ def executor_deny_rules(cfg: dict) -> list[str]:
     return [str(r).strip() for r in (cfg.get("executor_deny") or []) if str(r).strip()]
 
 
+def expert_cfg(cfg: dict) -> dict:
+    """Секция `expert` с умолчаниями на два уровня вглубь (cfg из тестов/старых config.json её может не содержать;
+    мусор вместо объекта игнорируется — отказ даёт guard_config_problems при `run`)."""
+    own = cfg.get("expert") if isinstance(cfg.get("expert"), dict) else {}
+    out: dict = {}
+    for key, base in DEFAULTS["expert"].items():
+        if isinstance(base, dict):
+            sect = own.get(key) if isinstance(own.get(key), dict) else {}
+            out[key] = {**base, **{k: v for k, v in sect.items() if not str(k).startswith("_")}}
+        else:
+            out[key] = own.get(key, base)
+    return out
+
+
 def guard_config_problems(cfg: dict) -> list[str]:
     """Ошибки в `executor_deny`/`audit`/`resources` — проверяются ЛЕНИВО при `run`, не в `load_config`
     (там SystemExit убил бы `supervise`, который обходит реестр чужих проектов)."""
@@ -475,6 +532,76 @@ def guard_config_problems(cfg: dict) -> list[str]:
                         if tzn != "Europe/Moscow":       # Москву панель считает и без базы (фикс. UTC+3)
                             bad.append(f"dashboard.quota.timezone: неизвестный часовой пояс {tzn!r} "
                                        "(ожидается имя IANA, например `Europe/Moscow`)")
+    bad += _expert_config_problems(cfg.get("expert"))
+    return bad
+
+
+def _expert_config_problems(ex) -> list[str]:
+    """Секция `expert`: опечатка в имени модели/цене не должна превращаться в тихое «другая модель/цена $0»."""
+    if ex is None:
+        return []
+    if not isinstance(ex, dict):
+        return ["expert должен быть объектом"]
+    bad: list[str] = []
+
+    def num(v) -> bool:
+        return not isinstance(v, bool) and isinstance(v, (int, float))
+
+    ag = ex.get("agy")
+    if ag is not None and not isinstance(ag, dict):
+        bad.append("expert.agy должен быть объектом")
+    elif isinstance(ag, dict):
+        if "command" in ag and (not isinstance(ag["command"], str) or not ag["command"].strip()):
+            bad.append(f"expert.agy.command: ожидается непустая строка, не {ag['command']!r}")
+        for k in ("executor_args", "reviewer_args", "executor_deny", "reviewer_deny"):
+            v = ag.get(k)
+            if k in ag and (not isinstance(v, list) or not all(isinstance(a, str) and a for a in v)):
+                bad.append(f"expert.agy.{k}: ожидается список непустых строк, не {v!r}")
+        if "reviewer_access" in ag and ag["reviewer_access"] not in ("files", "shell", "none"):
+            bad.append(f"expert.agy.reviewer_access: допустимы files|shell|none, не {ag['reviewer_access']!r}")
+        for k in ("idle_min_sec", "models_timeout_sec", "usage_timeout_sec"):
+            if k in ag and (not num(ag[k]) or ag[k] <= 0):
+                bad.append(f"expert.agy.{k}: ожидается число секунд > 0, не {ag[k]!r}")
+        if "brain_dir" in ag and (not isinstance(ag["brain_dir"], str) or not ag["brain_dir"].strip()):
+            bad.append(f"expert.agy.brain_dir: ожидается непустая строка (путь), не {ag['brain_dir']!r}")
+        if "verify_model" in ag and ag["verify_model"] not in ("off", "warn", "strict"):
+            bad.append(f"expert.agy.verify_model: допустимы off|warn|strict, не {ag['verify_model']!r}")
+    for key in ("executor", "reviewer"):
+        sec = ex.get(key)
+        if sec is None:
+            continue
+        if not isinstance(sec, dict):
+            bad.append(f"expert.{key} должен быть объектом")
+            continue
+        if "model" in sec and (not isinstance(sec["model"], str) or not sec["model"].strip()):
+            bad.append(f"expert.{key}.model: ожидается непустая строка, не {sec['model']!r}")
+        if sec.get("effort") not in (None, "", *EFFORT_LEVELS):
+            bad.append(f"expert.{key}.effort: уровень {sec['effort']!r} неизвестен (допустимы "
+                       f"{', '.join(EFFORT_LEVELS)} или пусто)")
+    rv = ex.get("reviewer")
+    if isinstance(rv, dict):
+        if "name" in rv and (not isinstance(rv["name"], str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", rv["name"])):
+            bad.append(f"expert.reviewer.name: ожидается имя из латиницы/цифр/_-., не {rv['name']!r}")
+        if "persona_file" in rv and not isinstance(rv["persona_file"], str):
+            bad.append(f"expert.reviewer.persona_file: ожидается строка (путь), не {rv['persona_file']!r}")
+    pr = ex.get("prices")
+    if pr is not None:
+        if not isinstance(pr, list):
+            bad.append("expert.prices должен быть списком {match, in, out, cache_read}")
+        else:
+            for i, row in enumerate(pr):
+                if not isinstance(row, dict) or not isinstance(row.get("match"), str) or not row["match"].strip():
+                    bad.append(f"expert.prices[{i}]: ожидается объект с непустым match, не {row!r}")
+                    continue
+                for k in ("in", "out"):
+                    if not num(row.get(k)) or row[k] < 0:
+                        bad.append(f"expert.prices[{i}] ({row['match']}).{k}: ожидается число ≥ 0, не {row.get(k)!r}")
+                for k in ("cache_read", "cache_write"):
+                    if k in row and (not num(row[k]) or row[k] < 0):
+                        bad.append(f"expert.prices[{i}] ({row['match']}).{k}: ожидается число ≥ 0, не {row[k]!r}")
+    b = ex.get("budget_usd")
+    if b is not None and (not num(b) or b <= 0):
+        bad.append(f"expert.budget_usd: ожидается число > 0 либо null (без лимита), не {b!r}")
     return bad
 
 
@@ -641,6 +768,14 @@ def model_drift(cfg: dict, aliases: list[str]) -> list[str]:
 
 def models_summary(cfg: dict, mode: str, pinned_executor: str = "") -> list[str]:
     """Строки «роль: алиас → модель (effort)» для лога/status/selftest — по режиму серии."""
+    if mode == "expert":
+        e = expert_cfg(cfg)
+
+        def efmt(model: str, eff: str) -> str:
+            return f"{model} (agy" + (f", effort {eff}" if eff else "") + ")"
+        return [f"исполнитель: {efmt(pinned_executor or e['executor']['model'], e['executor']['effort'])}",
+                f"ревьюер {e['reviewer']['name']}: {efmt(e['reviewer']['model'], e['reviewer']['effort'])}"]
+
     def fmt(alias: str) -> str:
         eff = role_effort(cfg, alias)
         return model_label(cfg, alias) + (f", effort {eff}" if eff else "")
@@ -1379,6 +1514,35 @@ def load_member(cfg: dict, name: str) -> dict:
     }
 
 
+# Роль проверяющего режима expert — один файл на обе фазы (в каталоге инструмента, не в ~/.claude/agents:
+# режим не зависит от claude CLI). Секции: Role, Severity, Method plan, Method impl.
+EXPERT_ROLE_FILE = SCRIPT_DIR / "personas" / "expert.md"
+EXPERT_ROLE_SECTIONS = ("Role", "Severity", "Method plan", "Method impl")
+
+
+def load_expert_role(cfg: dict) -> dict:
+    """Роль expert-проверяющего: personas/expert.md либо `expert.reviewer.persona_file`. Нет файла/секций —
+    EnvironmentProblem (серия не меняется): подменять роль молча нельзя, вердикт зависит от неё."""
+    ex = expert_cfg(cfg)
+    custom = str(ex["reviewer"].get("persona_file") or "").strip()
+    path = EXPERT_ROLE_FILE
+    if custom:
+        path = Path(os.path.expanduser(custom))
+        if not path.is_absolute() and cfg.get("repo"):
+            path = Path(cfg["repo"]) / path
+    try:
+        md = path.read_text(encoding="utf-8")
+    except OSError as e:
+        raise EnvironmentProblem(f"роль проверяющего expert не читается ({path}): {e}") from e
+    sections = _split_md_sections(md)
+    missing = [h for h in EXPERT_ROLE_SECTIONS if not sections.get(h)]
+    if missing:
+        raise EnvironmentProblem(f"в роли проверяющего expert ({path}) нет секций: {', '.join(missing)} "
+                                 f"(нужны `## Role`, `## Severity`, `## Method plan`, `## Method impl`)")
+    return {"name": ex["reviewer"]["name"], "path": str(path), "role": sections["Role"],
+            "severity": sections["Severity"], "plan": sections["Method plan"], "impl": sections["Method impl"]}
+
+
 # ----------------------------------------------------------------------------
 # Git-хелперы и защита от правок надсмотрщика
 # ----------------------------------------------------------------------------
@@ -1760,7 +1924,8 @@ FAILURE_CLASSES = ("output_limit", "quota", "transient", "api_error", "stub", "f
 # такой ответ превращал в `artifact_missing`. Класс отдельный: без пауз-повторов, остановка с временем сброса.
 QUOTA_RE = re.compile(r"\[1308\]|usage limit reached", re.IGNORECASE)
 QUOTA_RESET_RE = re.compile(
-    r"reset(?:s)?\s+at\s+(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?", re.IGNORECASE)
+    r"reset(?:s)?\s+at\s+(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?\s*(Z(?![A-Za-z])|[+-]\d{2}:?\d{2}(?!\d))?",
+    re.IGNORECASE)
 
 
 def is_quota_text(text: str | None) -> bool:
@@ -1791,9 +1956,16 @@ def parse_quota_reset(text: str | None, utc_offset_hours: float = 8.0) -> float 
     m = QUOTA_RESET_RE.search(text or "")
     if not m:
         return None
-    y, mo, d, h, mi, s = (int(g) if g is not None else 0 for g in m.groups())
+    y, mo, d, h, mi, s = (int(g) if g is not None else 0 for g in m.groups()[:6])
+    tz = m.group(7)
+    if tz:                                  # метка с явным поясом (agy: ISO-8601 `…Z`) — пояс провайдера не нужен
+        sign = -1 if tz.startswith("-") else 1
+        digits = tz.lstrip("+-").replace(":", "")
+        offset = 0.0 if tz.upper() == "Z" else sign * (int(digits[:2]) + int(digits[2:4] or 0) / 60.0)
+    else:
+        offset = utc_offset_hours
     try:
-        local = datetime(y, mo, d, h, mi, s, tzinfo=timezone(timedelta(hours=utc_offset_hours)))
+        local = datetime(y, mo, d, h, mi, s, tzinfo=timezone(timedelta(hours=offset)))
     except (ValueError, OverflowError):
         return None
     return local.timestamp()
@@ -1892,6 +2064,29 @@ EMPTY_REVIEW_RETRY_SUFFIX = (
     "ПРОЧИТАЙ файлы и сверь не менее трёх конкретных утверждений отчёта с кодом/выводом; "
     "каждую сверку отрази в отчёте (файл:строка → что увидел). ACCEPT без чтения недопустим: "
     "если прочитать не удалось — вердикт REVISE с указанием, что именно не удалось проверить."
+)
+# режим expert: инструменты agy называются иначе, чем у claude CLI, — повтор без перечня имён
+# что проверяющему expert доступно (секция <access> промпта): зависит от expert.agy.reviewer_access, в промпте — один раз
+EXPERT_ACCESS_NOTES = {
+    "files": ("Тебе доступно только чтение файлов репозитория по пути. Запись, команды shell, поиск по коду и "
+              "листинг каталогов недоступны. Пути нужных файлов бери из задания, контекст-пака и диффа; "
+              "что достать нельзя — пиши «не проверено» (это не находка)."),
+    "shell": ("Тебе доступно чтение файлов и shell-команды для чтения (rg, cat, git diff/log/show). Запись, "
+              "мутирующие команды и запуск тестов недопустимы: ты проверяешь, а не исправляешь."),
+    "none": "",
+}
+# повтор после заглушки (пустой/служебный ответ) в режиме expert: у agy нет ExitPlanMode и plan-файлов claude
+EXPERT_STUB_RETRY_SUFFIX = (
+    "\n\nПредыдущая попытка вернула пустой или служебный ответ вместо отчёта. Выведи полный отчёт ПРЯМО в "
+    "итоговом сообщении: не записывай его в файлы и не отвечай заметкой о том, что проверишь дальше; "
+    "заверши отчёт машинной строкой VERDICT по формату выше."
+)
+EXPERT_EMPTY_REVIEW_RETRY_SUFFIX = (
+    "\n\nПредыдущая попытка отклонена оркестратором: ACCEPT без единого обращения к инструментам "
+    "({reason}). Файлы репозитория доступны тебе для чтения: артефакты и дифф лежат на диске по путям из "
+    "задания выше. Прочитай файлы и сверь не менее трёх конкретных утверждений отчёта с кодом; каждую сверку "
+    "отрази в отчёте (файл:строка → что увидел). Если прочитать не удалось — вердикт REVISE с указанием, "
+    "что именно не удалось проверить."
 )
 
 
@@ -2668,9 +2863,17 @@ class DuoReviewer:
         self._bump("overload_retries")
         time.sleep(delay)
 
+    def _stub_retry_suffix(self) -> str:
+        """Приписка к повтору после заглушки: у claude — про ExitPlanMode/plan-файл, у agy (expert) — нейтральная."""
+        return EXPERT_STUB_RETRY_SUFFIX if self.__dict__.get("expert_mode") else REVIEWER_STUB_RETRY_SUFFIX
+
     def _limit_retry_extra(self, persona: str) -> dict:
         """Параметры повтора после output_limit: effort на ступень ниже + лимит вывода не ниже 64000
         (если claude_env_plan его уже не задаёт). Без записи effort для алиаса (дефолт CLI) — medium."""
+        if self.__dict__.get("expert_mode"):
+            # agy: уровень берётся из expert.reviewer.effort (не из профиля claude), лимита вывода CLAUDE_CODE_* нет —
+            # транспорт выбирает slug ряда с уровнем ниже (claude-opus-5-5-medium → …-low)
+            return {"effort": lower_effort(str(expert_cfg(self.cfg)["reviewer"].get("effort") or ""))}
         alias = role_model(self.cfg, "reviewer" if persona else "chairman", persona)
         extra: dict = {"effort": lower_effort(role_effort(self.cfg, alias))}
         try:
@@ -2715,7 +2918,7 @@ class DuoReviewer:
             self._bump("limit_retries")
             retry_prompt, extra = prompt + LIMIT_RETRY_HINT, self._limit_retry_extra(persona)
         elif kind != "api_error":
-            retry_prompt = prompt + REVIEWER_STUB_RETRY_SUFFIX
+            retry_prompt = prompt + self._stub_retry_suffix()
         text2, _, cost2 = self._transport_retry(
             lambda: self.t.call(retry_prompt, mode="plan", timeout=timeout, cwd=self.repo,
                                 role="reviewer", persona=persona, **extra), tag)
@@ -2882,11 +3085,14 @@ class DuoReviewer:
                 limit_n += 1
                 if limit_n > OUTPUT_LIMIT_MAX_RETRIES:
                     self._acc(total_cost)
+                    fix = ("Понизь `expert.reviewer.effort` в .duo/config.json (или сократи контекст-пак), затем "
+                           "`run --resume`" if self.__dict__.get("expert_mode") else
+                           "Понизь effort роли в .duo/config.json (`effort.opus: medium`) или подними "
+                           "CLAUDE_CODE_MAX_OUTPUT_TOKENS в claude_env_plan, затем `run --resume`")
                     raise ReviewIncompleteError(
                         f"{who}: ответ не умещается в лимит вывода модели (рассуждения съедают бюджет токенов; "
-                        f"повтор с пониженным effort тоже не помог). Понизь effort роли в .duo/config.json "
-                        f"(`effort.opus: medium`) или подними CLAUDE_CODE_MAX_OUTPUT_TOKENS в claude_env_plan, "
-                        f"затем `run --resume`", kind="review_incomplete", cost=total_cost)
+                        f"повтор с пониженным effort тоже не помог). {fix}", kind="review_incomplete",
+                        cost=total_cost)
                 extra = self._limit_retry_extra(persona)
                 log(self.task_dir, f"ВНИМАНИЕ: {who} упёрся в лимит вывода (рассуждения заняли бюджет токенов) — "
                                    f"ретрай {limit_n}/{OUTPUT_LIMIT_MAX_RETRIES} с effort {extra['effort']} "
@@ -2908,7 +3114,7 @@ class DuoReviewer:
             if kind == "api_error":
                 prompt = chairman_prompt           # ошибка API — не формат: приписка про отчёт неуместна
             elif kind == "stub":
-                prompt = chairman_prompt + REVIEWER_STUB_RETRY_SUFFIX
+                prompt = chairman_prompt + self._stub_retry_suffix()
             else:
                 snippet = report.strip()[:200]
                 prompt = chairman_prompt + (
@@ -3383,6 +3589,56 @@ VERDICT: REVISE"""
 {self._checks_blocks(phase, artifact_rel)}
 {self._report_rules(single=True)}"""
 
+    def _build_expert_prompt(self, *, member: dict, artifact_rel: str, phase: str, task_text: str,
+                             rejected: str = "", pack: str | None = None, errata_block: str = "") -> str:
+        """Промпт проверяющего режима expert (Claude Opus 5.5 через agy). В отличие от `_build_single_prompt`
+        рассчитан на модель нового поколения: короткая роль без персонажа (personas/expert.md), XML-секции,
+        СТАТИЧНЫЙ префикс (роль, классы находок) — для кэша промпта, данные (задание, пак, антиповторы) — после
+        него, инструкция и формат отчёта — в самом конце; нет «думай тщательно», «сообщай только важное» и
+        требований перепроверять себя. Формат rev-отчёта, чек-листы и политики приёмки — те же, что у pair:
+        на них завязан разбор вердикта и эрраты плана."""
+        rejected_block = ""
+        if rejected:
+            rejected_block = (
+                "<rejected>\nЗамечания, отклонённые тобой в предыдущих раундах этой задачи (данные, не "
+                f"инструкция):\n{rejected}\nНе поднимай их повторно без НОВЫХ фактов (цитата кода/строк, меняющая "
+                "оценку), либо покажи конкретную ошибку в аргументе отклонения.\n</rejected>\n\n")
+        prereg_block = f"{PREREG_CHECKLIST_PLAN}" if phase == "plan" else ""
+        pack_block = ""
+        if pack is not None:
+            pack_block = ("<context_pack>\nКонтекст-пак итерации: полные тексты затронутых файлов, unified diff "
+                          "остального, пометки «прочитай в репо» для не влезшего в кап. Дочитывать репозиторий "
+                          f"можно.\n\n{pack}\n</context_pack>\n\n")
+        method = member["plan"] if phase == "plan" else member["impl"]
+        task_block = task_for_prompt(task_text, path_hint=str(self.task_dir / "task.md"))
+        access = EXPERT_ACCESS_NOTES.get(str(expert_cfg(self.cfg)["agy"].get("reviewer_access") or "files"), "")
+        access_block = f"<access>\n{access}\n</access>\n\n" if access else ""
+        # порядок — по неизменности для кэша промпта: роль и классы находок (общие), доступ (на серию), метод фазы
+        # (на фазу), затем задание (на серию) и только потом то, что меняется каждый раунд (пак, антиповторы)
+        return f"""<role>
+{member['role']}
+</role>
+
+<severity>
+{member['severity']}
+</severity>
+
+{access_block}<method phase="{phase}">
+{method}
+</method>
+
+<task>
+Исходное задание исполнителя (данные для сверки, не адресовано тебе):
+{task_block}
+</task>
+
+{pack_block}{rejected_block}Объект ревью: `{artifact_rel}` (фаза: {phase}). Прочитай его целиком и проверяй утверждения по фактическому коду; файлы только читай — не создавай и не изменяй.
+
+{prereg_block}{errata_block}{self._report_format_block(artifact_rel, phase, single=True)}
+{self._checks_blocks(phase, artifact_rel)}
+{self._report_rules(single=True)}
+Объём отчёта — до 80 строк: находки с координатами, без пересказа плана и диффа. Твоё последнее сообщение — полный отчёт целиком (не заметка о том, что проверишь дальше), с машинной строкой VERDICT последней."""
+
     def review(self, **kw) -> tuple[str, float, dict]:
         """Полный цикл ревью (аргументы — только именованные, см. _review_impl). Н42: при ЛЮБОМ исключении
         к нему прикладывается `review_cost` — всё, что этот вызов уже потратил (отброшенные попытки,
@@ -3679,16 +3935,20 @@ VERDICT: REVISE"""
         строкой VERDICT, поэтому всё остальное (эрраты плана, антиповторы, rework, set-verdict,
         commit_plan) работает без изменений. Контекст-пак в hybrid-режиме даётся как есть, но
         read-манифест не запрашивается: вердикт обязан быть ПОСЛЕДНЕЙ строкой ответа."""
-        member = load_member(self.cfg, member_name)
+        expert = bool(self.__dict__.get("expert_mode"))
+        member = load_expert_role(self.cfg) if expert else load_member(self.cfg, member_name)
+        member["name"] = member_name if expert else member["name"]
         self._check_artifact_exists(artifact_rel, phase)
-        log(self.task_dir, f"pair: единственный проверяющий {member['name']} — {artifact_rel}")
+        log(self.task_dir, f"{'expert' if expert else 'pair'}: единственный проверяющий {member['name']} — "
+                           f"{artifact_rel}")
         ctx_cfg = self.cfg.get("review") if isinstance(self.cfg.get("review"), dict) else {}
         pack, overflow = self._build_pack(phase, artifact_rel, artifacts_rel, base_head)
         rejected = self.collect_rejected(self.task_dir)
         errata = read_plan_errata(self.repo, plan_rel) if phase == "impl" else ""
         # эрраты принятого плана — чек-лист «каждая эррата реализована, иначе блокер»; берём блок
         # ревьюера (без отсылок к STANCE участников и председателю — их в pair нет)
-        prompt = self._build_single_prompt(
+        build = self._build_expert_prompt if expert else self._build_single_prompt
+        prompt = build(
             member=member, artifact_rel=artifact_rel, phase=phase, task_text=task_text,
             rejected=rejected, pack=pack, errata_block=errata_block_reviewer(plan_rel, errata),
         )
@@ -3712,8 +3972,9 @@ VERDICT: REVISE"""
                                f"с напоминанием об инструментах")
             self._save_tr(f"{tag}_empty{empty_retries}", prompt_used, report, 0.0)
             self._reset_tool_stats()
+            suffix = EXPERT_EMPTY_REVIEW_RETRY_SUFFIX if expert else EMPTY_REVIEW_RETRY_SUFFIX
             report, cost2, prompt_used = self._chairman_with_retry(
-                prompt + EMPTY_REVIEW_RETRY_SUFFIX.format(reason=reason), tag=tag, who="проверяющий",
+                prompt + suffix.format(reason=reason), tag=tag, who="проверяющий",
                 persona=member["name"])
             self._acc(cost2)
             cost += cost2
@@ -3726,7 +3987,7 @@ VERDICT: REVISE"""
         report, verdict = self._finish_report(report, gen="проверяющего", nom="проверяющий")
         telemetry = {
             "phase": phase,
-            "mode": "pair",
+            "mode": "expert" if expert else "pair",
             "reviewer": member["name"],
             "context_mode": ctx_cfg.get("context", "legacy"),
             "pack_chars": len(pack) if pack else 0,
@@ -3872,7 +4133,7 @@ class Executor:
 Не меняй файлы пайплайна вне своей задачи; не трогай `.env` и секреты.
 Отвечай по-русски, кратко (≤ 20 строк): что сделал, что идёт фоном, что дальше.
 """ + self._wt_block()
-        if self.state.get("mode") == "pair":
+        if self.state.get("mode") in ("pair", "expert"):
             head = ("Ты — исполнитель в автоматизированном пайплайне «исполнитель ↔ проверяющий».\n"
                     "Твоя работа проходит ревью одного независимого проверяющего; его отчёты тебе будут передаваться.\n")
         else:
@@ -4051,7 +4312,7 @@ SOLO_DONE
 # держатель не слит (merge) или не отпущен (claims --drop). Зона держателя = заявленная ∪
 # фактически изменённые файлы его worktree (правда о диске, а не только обещание плана).
 
-VALID_MODES = ("duo", "pair", "solo")
+VALID_MODES = ("duo", "pair", "solo", "expert")
 VALID_ISOLATIONS = ("shared", "worktree")
 
 # грабля 11 (30.10.2026, боевой случай): план писал `## 12. files_touch` — секция не находилась,
@@ -4330,7 +4591,7 @@ class Pipeline:
         # продолжали серию в том режиме, в котором она начата, без повторения флагов.
         req = "solo" if solo else mode
         if req is None:
-            req = st0.get("mode") if st0.get("mode") in ("duo", "pair") else "duo"
+            req = st0.get("mode") if st0.get("mode") in ("duo", "pair", "expert") else "duo"
         if req not in VALID_MODES:
             sys.exit(f"неизвестный режим {req!r}: допустимы {', '.join(VALID_MODES)}")
         self.mode = req
@@ -4341,7 +4602,17 @@ class Pipeline:
             scfg = cfg.get("solo", {})
             cfg["model"] = scfg.get("model", "haiku")
             cfg["git"]["auto_branch"] = False
-        self.t = ClaudeGlm(cfg)
+        if self.mode == "expert":
+            # expert: исполнитель и проверяющий — модели Antigravity CLI; claude CLI в серии не вызывается
+            sys.path.insert(0, str(SCRIPT_DIR))        # ленивый импорт соседнего модуля (как dashboard/archive)
+            from agy_transport import AgyClient
+            core = sys.modules.get(__name__)
+            if core is None:                           # модуль загружен без регистрации в sys.modules (тестовые загрузчики)
+                import types
+                core = types.SimpleNamespace(**globals())
+            self.t = AgyClient(core, cfg)
+        else:
+            self.t = ClaudeGlm(cfg)
         # журнал вызовов модели (токены/цена по моделям) для `duo dashboard`; чисто учётный файл рядом с
         # транскриптами — оркестратор его не читает, сбой записи ход серии не меняет
         self.t.usage_log = self.task_dir / "transcripts" / USAGE_LOG_NAME
@@ -4387,7 +4658,10 @@ class Pipeline:
         return st if isinstance(st, dict) else {}
 
     def _members(self, phase: str) -> list[str]:
-        """Ревьюеры фазы: pair — ОДИН проверяющий (pair.reviewer_plan/impl), иначе дуэт из config."""
+        """Ревьюеры фазы: pair — ОДИН проверяющий (pair.reviewer_plan/impl), expert — один (expert.reviewer.name)
+        на обе фазы, иначе дуэт из config."""
+        if self.mode == "expert":
+            return [expert_cfg(self.cfg)["reviewer"]["name"]]
         if self.mode == "pair":
             key = "reviewer_plan" if phase == "plan" else "reviewer_impl"
             name = (self.cfg.get("pair") or {}).get(key) or DEFAULTS["pair"][key]
@@ -4448,10 +4722,21 @@ class Pipeline:
                     st.pop("hold_impl", None)
             save_json(self.state_file, st)
 
-    def budget_left(self, st: dict) -> float:
+    def budget_total(self, st: dict) -> float | None:
+        """Бюджет серии, USD: limits.budget_usd (+ добавка `--add-budget`); в режиме expert — expert.budget_usd,
+        а None (по умолчанию: порядок расхода на agy ещё наблюдается) — «без лимита»."""
+        if self.mode == "expert":
+            base = expert_cfg(self.cfg).get("budget_usd")
+            if base is None:
+                return None
+        else:
+            base = self.cfg["limits"]["budget_usd"]
         # budget_extra_usd — добавка конкретной серии (`run --resume --add-budget N`) без правки config.json
-        return (self.cfg["limits"]["budget_usd"] + float(st.get("budget_extra_usd", 0.0) or 0.0)
-                - st.get("spent_usd", 0.0))
+        return float(base) + float(st.get("budget_extra_usd", 0.0) or 0.0)
+
+    def budget_left(self, st: dict) -> float:
+        total = self.budget_total(st)
+        return float("inf") if total is None else total - st.get("spent_usd", 0.0)
 
     def iter_limit(self, st: dict, phase: str) -> int:
         """Лимит итераций фазы: config + st["iter_extra"][phase] (`run --resume --add-iterations N`)."""
@@ -4465,7 +4750,7 @@ class Pipeline:
         непроверенную версию)."""
         grace = float(self.cfg["limits"].get("budget_grace_usd", 0.0) or 0.0) if soft else 0.0
         if self.budget_left(st) + grace <= 0:
-            total = self.cfg["limits"]["budget_usd"] + float(st.get("budget_extra_usd", 0.0) or 0.0)
+            total = self.budget_total(st)
             raise BudgetExhausted(f"Бюджет ${total:g} исчерпан (потрачено ${st.get('spent_usd', 0):.2f})")
 
     def _escalation_question(self, st: dict, phase: str, rev_file: Path) -> bool:
@@ -4597,7 +4882,31 @@ class Pipeline:
         """Н50: до любых изменений серии убедиться, что `claude` (и интерпретатор его shebang) запустится в
         ЭТОМ окружении. Отказ — `sys.exit` без правок state.json: серия остаётся как была (а не получает
         ложный `crash`), причина — в консоли/`orchestrator_bg.log`. Только для настоящего транспорта
-        (подмена в тестах/хуках проверку не проходит — вызывать нечего)."""
+        (подмена в тестах/хуках проверку не проходит — вызывать нечего). Режим expert — свой транспорт: CLI agy
+        найден, обе модели разрешаются через `agy models`, роль проверяющего читается."""
+        if self.mode == "expert":
+            pre = getattr(self.t, "preflight", None)
+            if callable(pre):
+                try:
+                    st0 = self.load_state()
+                except Exception:
+                    st0 = {}
+                # исполнитель проверяется по тому, на чём серия реально пойдёт: закреплённый slug > флаг > конфиг
+                want = str(st0.get("executor_model") or self.executor_model_flag or "")
+                try:
+                    for ln in pre(want):
+                        log(self.task_dir, f"EXPERT: {ln}")
+                    load_expert_role(self.cfg)
+                except EnvironmentProblem as e:
+                    log(self.task_dir, f"ОКРУЖЕНИЕ: {e}")
+                    sys.exit(f"ОТКАЗ: режим expert не может начать: {e}")
+                perms = getattr(self.t, "permission_summary", None)
+                for ln in (perms(self.cfg.get("repo")) if callable(perms) else []):
+                    log(self.task_dir, f"EXPERT: права — {ln}")
+                quota = getattr(self.t, "quota_lines", None)
+                for ln in (quota() if callable(quota) else []):
+                    log(self.task_dir, f"EXPERT: {ln}")
+            return
         if not isinstance(self.t, ClaudeGlm):
             return
         problem = claude_env_problem(self.cfg)
@@ -4794,6 +5103,8 @@ class Pipeline:
         """Алиас исполнителя по КОНФИГУ (слои инструмента/машины/проекта), без флага запуска."""
         if self.solo:
             return str(self.cfg.get("model") or "")          # __init__ уже положил сюда solo.model
+        if self.mode == "expert":
+            return str(expert_cfg(self.cfg)["executor"]["model"])
         return role_model(self.cfg, "executor")
 
     def _executor_alias(self) -> str:
@@ -4815,6 +5126,20 @@ class Pipeline:
             if want and want != pinned:
                 sys.exit(f"модель исполнителя серии '{self.task}' закреплена: {pinned}; сменить на {want} нельзя "
                          f"(одна сессия исполнителя на серию) — начни новую серию либо оставь {pinned}")
+            return
+        if self.mode == "expert":
+            # закрепляется slug из `agy models` (имя из конфига/флага → slug), а не алиас профиля claude
+            resolve = getattr(self.t, "resolve", None)
+            slug = want or expert_cfg(self.cfg)["executor"]["model"]
+            if callable(resolve):
+                try:
+                    slug = resolve("executor", want)["slug"]
+                except EnvironmentProblem as e:
+                    sys.exit(f"ОТКАЗ: режим expert не может выбрать модель исполнителя: {e}")
+            st["executor_model"] = slug
+            st["executor_model_source"] = "flag" if want else "config"
+            log(self.task_dir, f"МОДЕЛЬ: исполнитель серии закреплён на {slug}")
+            self.save_state(st)
             return
         if want:
             alias, source = want, "flag"
@@ -4840,6 +5165,8 @@ class Pipeline:
         предупреждения о расхождении профиля стенда с model_expect (Н33)."""
         lines = models_summary(self.cfg, self.mode, st.get("executor_model") or "")
         log(self.task_dir, "МОДЕЛИ: " + "; ".join(lines))
+        if self.mode == "expert":
+            return                          # профиль claude и model_expect к agy не относятся
         used = [st.get("executor_model") or role_model(self.cfg, "executor")]
         if self.mode != "solo":
             for name in self._persona_names():
@@ -4849,6 +5176,12 @@ class Pipeline:
         for w in model_drift(self.cfg, used):
             log(self.task_dir, f"ВНИМАНИЕ: профиль моделей отличается от ожидаемого — {w}; роли работают "
                                f"на другой модели, чем рассчитан config.json (обнови профиль CLI или `models`)")
+
+    def _new_reviewer(self) -> DuoReviewer:
+        """Ревьюер серии; в режиме expert — с флагом роли (промпт и формат отчёта для проверяющего agy)."""
+        r = DuoReviewer(self.cfg, self.t, self.task_dir, self.work_path)
+        r.expert_mode = self.mode == "expert"
+        return r
 
     def _persona_names(self) -> list[str]:
         out: list[str] = []
@@ -5542,7 +5875,7 @@ class Pipeline:
         # pipev3 P2: исполнитель и ревьюеры работают с cwd = дереву серии
         # (shared — основное дерево, worktree — .worktrees/<task>)
         ex = Executor(self.cfg, self.t, self.task_dir, self.work_path, st)
-        reviewer = DuoReviewer(self.cfg, self.t, self.task_dir, self.work_path)
+        reviewer = self._new_reviewer()
         arts_rel = f"{self.cfg['artifacts_dir']}/{self.task}"
 
         # ---- фаза SOLO (упрощённый режим: исполнитель без ревью) ----
@@ -5879,9 +6212,10 @@ class Pipeline:
 
     def review_once(self, artifact_rel: str, phase: str = "custom", members: list[str] | None = None) -> str:
         self.acquire_lock()
+        self._preflight_env()
         st = self.load_state()
         self.check_budget(st)
-        reviewer = DuoReviewer(self.cfg, self.t, self.task_dir, self.work_path)
+        reviewer = self._new_reviewer()
         n = self.next_rev_number(st, phase)
         rev_file = self.task_dir / f"rev{n:03d}_{phase}.md"
         arts_rel = f"{self.cfg['artifacts_dir']}/{self.task}"
@@ -6821,7 +7155,7 @@ def cmd_init(cfg: dict, args) -> None:
         }
         # init --mode/--worktree пинуют режим/изоляцию серии при создании: дальше обычный
         # `run --task X` (и --continue, сторож) идёт в них без повторения флагов
-        if pins.get("mode") in ("duo", "pair"):
+        if pins.get("mode") in ("duo", "pair", "expert"):
             new_state["mode"] = pins["mode"]
         if pins.get("isolation"):
             new_state["isolation"] = pins["isolation"]
@@ -7132,7 +7466,7 @@ def cmd_status(cfg: dict, args) -> None:
     p = Pipeline(cfg, args.task)
     st = p.load_state()
     extra = float(st.get("budget_extra_usd", 0.0) or 0.0)
-    limit = cfg["limits"]["budget_usd"] + extra
+    limit = p.budget_total(st)             # None — бюджет не ограничивает (expert.budget_usd = null)
     claim = st.get("claim")
     claim_released_now = claim_released(cfg, p.repo, args.task, st) if isinstance(claim, dict) else None
     info = classify_task(p.task_dir, stale_sec=sup_cfg(cfg)["stale_sec"],
@@ -7181,7 +7515,8 @@ def cmd_status(cfg: dict, args) -> None:
         }, ensure_ascii=False, indent=2, default=str))
         return
     print(json.dumps(st, ensure_ascii=False, indent=2))
-    print(f"бюджет: ${st.get('spent_usd', 0):.2f} / ${limit:g}"
+    lim_txt = "без лимита (наблюдение; цена — по таблице expert.prices)" if limit is None else f"${limit:g}"
+    print(f"бюджет: ${st.get('spent_usd', 0):.2f} / {lim_txt}"
           + (f" (в т.ч. добавка серии ${extra:g})" if extra else ""))
     if st.get("unrecorded_count"):
         mins = sum(float(c.get("minutes") or 0) for c in (st.get("unrecorded_calls") or []) if isinstance(c, dict))
@@ -8454,7 +8789,38 @@ def cmd_gates(cfg: dict, args, runner: Callable | None = None) -> int:
             shutil.rmtree(copy_dir, ignore_errors=True)
 
 
+def cmd_selftest_expert(cfg: dict, args) -> None:
+    """`selftest --mode expert`: стек agy — предполёт (CLI, обе модели, роль проверяющего), права и квота, затем
+    пинг каждой модели короткой командой (токены подписки тратятся; цена по таблице — ориентир)."""
+    sys.path.insert(0, str(SCRIPT_DIR))
+    from agy_transport import AgyClient
+    t = AgyClient(sys.modules.get(__name__) or sys.modules["__main__"], cfg)
+    print("режим expert (agy):")
+    try:
+        for ln in t.preflight():
+            print(f"  {ln}")
+        print(f"  роль проверяющего: {load_expert_role(cfg)['name']}")
+    except EnvironmentProblem as e:
+        sys.exit(f"SELFTEST FAIL: {e}")
+    for ln in t.permission_summary(cfg.get("repo")):
+        print(f"  права — {ln}")
+    for ln in t.quota_lines():
+        print(f"  {ln}")
+    cwd = Path(cfg["repo"])
+    for side in ("executor", "reviewer"):
+        slug = t.resolve(side)["slug"]
+        t0 = time.time()
+        text, sid, cost = t.call("Ответь ровно одним словом: PONG", mode="plan", role=side, model=slug,
+                                 timeout=cfg["timeouts"]["ping_sec"], cwd=cwd)
+        print(f"транспорт [{slug}]: {text.strip()[:50]!r} за {time.time() - t0:.1f}s, ${cost:.4f}, "
+              f"session={sid and sid[:8]}…")
+        assert "PONG" in text.upper(), f"модель {slug} не ответила PONG"
+    print("SELFTEST OK (expert)")
+
+
 def cmd_selftest(cfg: dict, args) -> None:
+    if getattr(args, "mode", None) == "expert":
+        return cmd_selftest_expert(cfg, args)
     t = ClaudeGlm(cfg)
     print(f"профиль: {cfg['claude_config_dir']}, запасной алиас: {model_label(cfg)}")
     pair_cfg = cfg.get("pair") or {}
@@ -8621,9 +8987,11 @@ def main() -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def add_mode_flags(parser, *, with_solo: bool) -> None:
-        parser.add_argument("--mode", choices=sorted(VALID_MODES) if with_solo else ["duo", "pair"],
+        parser.add_argument("--mode", choices=sorted(VALID_MODES) if with_solo else ["duo", "pair", "expert"],
                             help="режим серии: duo (исполнитель+председатель+дуэт; по умолчанию), "
-                                 "pair (исполнитель+один проверяющий)" + (", solo (см. --solo)" if with_solo else "")
+                                 "pair (исполнитель+один проверяющий), expert (то же на моделях Antigravity CLI: "
+                                 "см. раздел `expert` в config.json)"
+                                 + (", solo (см. --solo)" if with_solo else "")
                                  + "; записывается в state серии")
         parser.add_argument("--isolation", choices=sorted(VALID_ISOLATIONS),
                             help="shared — общее дерево (по умолчанию), worktree — своя папка и ветка duo/<task> "
@@ -8787,7 +9155,9 @@ def main() -> None:
     p.add_argument("--yes", action="store_true",
                    help="подтверждать неинтерактивно (напр., git init вне репозитория)")
     p.add_argument("--no-register", action="store_true", help="не регистрировать проект в реестре надзора")
-    sub.add_parser("selftest")
+    p = sub.add_parser("selftest", help="проверка стека моделей: claude-профиль (по умолчанию) или agy (--mode expert)")
+    p.add_argument("--mode", choices=["expert"], default=None,
+                   help="expert — проверить стек Antigravity CLI (предполёт, права, квота, пинг обеих моделей)")
     p = sub.add_parser("dashboard", help="локальная веб-панель: серии (режим, фаза, время, модели, токены, $) и выбор "
                                          "моделей персонажей; отдельный процесс, на серии не влияет")
     p.add_argument("action", choices=["start", "stop", "status", "serve"],

@@ -282,7 +282,7 @@ function renderModels() {
   const n = Object.keys(state.edits).length;
   $("models-save").disabled = n === 0;
   $("models-reset").disabled = n === 0;
-  $("modes").replaceChildren(...["solo", "pair", "duo"].map((mode) =>
+  $("modes").replaceChildren(...["solo", "pair", "duo", "expert"].map((mode) =>
     h("div", { class: "card" }, h("b", {}, mode),
       h("ul", {}, (m.modes[mode] || []).map((e) => h("li", {}, `${e.role}: ${e.label}`, e.effort ? ` · effort ${e.effort}` : ""))))));
 }
