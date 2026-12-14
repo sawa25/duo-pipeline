@@ -805,6 +805,84 @@ def test_quota_exhaustion_is_read_from_usage_and_becomes_a_429_with_reset(agy):
     assert not duo.is_quota_text(text3)
 
 
+EXHAUSTED = (("5h", 0.0, "2026-12-14T10:30:00Z"), ("weekly", 0.6, "2026-12-20T00:00:00Z"))
+
+
+def _is_quota_429(text: str, meta: dict) -> bool:
+    return (text.startswith("API Error: 429 usage limit reached") and meta["api_error_status"] == 429
+            and duo.classify_failure(text, meta) == "quota")
+
+
+def test_quota_exhaustion_is_recognised_when_agy_dies_without_a_result_event(agy):
+    """Дыра «b»: CLI упёрся в окно и упал без result-события (текст ошибки — не про квоту): раньше это
+    транспортный сбой с тремя платными повторами, теперь — остановка по квоте с временем сброса."""
+    import datetime as dt
+    agy.set_usage(*EXHAUSTED)
+    agy.set_runs([{"events": [], "exit": 1, "stderr": "boom: connection reset by peer"}])
+    c = client(agy)
+    text, _sid, _cost = c.call("п", mode="plan", role="reviewer", timeout=30)
+    assert _is_quota_429(text, c.take_call_meta())
+    assert duo.parse_quota_reset(text) == dt.datetime(2026, 12, 14, 10, 30, tzinfo=dt.UTC).timestamp()
+    # окно в порядке — прежний транспортный сбой (повторы уместны)
+    agy.set_usage(("5h", 0.5, "2026-12-14T10:30:00Z"))
+    with pytest.raises(duo.ClaudeTransportError, match=r"без result-события \(rc=1\): boom"):
+        client(agy).call("п", mode="plan", role="reviewer", timeout=30)
+
+
+def test_quota_exhaustion_is_recognised_on_idle_kill(agy, monkeypatch):
+    """Дыра «b»: при исчерпанном окне CLI молчит до отсечки по тишине — это квота, а не «таймаут неактивности»."""
+    monkeypatch.setattr(duo, "TRANSPORT_POLL_SEC", 0.05)
+    run = ok_run()
+    run["events"] = run["events"][:1]
+    run["sleep"] = 30
+    agy.set_usage(*EXHAUSTED)
+    agy.set_runs([run])
+    c = client(agy, agy={"command": str(agy.script), "idle_min_sec": 0.3})
+    text, _sid, _cost = c.call("п", mode="plan", role="reviewer", timeout=0)
+    assert _is_quota_429(text, c.take_call_meta()) and "тишина потока" in text
+
+
+@pytest.mark.parametrize("run", [
+    ok_run("", status="ERROR", error=""),                                       # ERROR без текста ошибки
+    ok_run("", status="ERROR", error="internal error"),                         # текст не про квоту
+    ok_run("", status="WAITING"),                                               # пустой ответ, статус не ERROR
+], ids=["error-empty", "error-unrelated", "waiting"])
+def test_quota_exhaustion_decides_by_usage_snapshot_not_by_error_wording(agy, run):
+    agy.set_usage(*EXHAUSTED)
+    agy.set_runs([run])
+    c = client(agy)
+    text, _sid, _cost = c.call("п", mode="plan", role="reviewer", timeout=30)
+    assert _is_quota_429(text, c.take_call_meta())
+
+
+def test_exhausted_window_without_reset_time_stops_honestly_without_a_fake_label(agy):
+    """Замер 14.12.2026 на настоящем `agy`: у исчерпанного окна `5h` поле `reset_time` пусто. Текст не должен
+    кончаться пустым «reset at » — пайплайн остановится как «время сброса не названо» (решает человек), а в
+    журнале предполёта скажет об этом словами. Если исчерпано и окно с меткой (weekly) — берётся она."""
+    doc = {"command": {"data": {"groups": [{
+        "name": "Claude + GPT-OSS", "description": "Models: Claude Opus 5.5",
+        "buckets": [{"window": "5h", "name": "5h", "remaining_fraction": 0.0}]}]}}}
+    agy.usage_file.write_text(json.dumps(doc), encoding="utf-8")
+    agy.set_runs([{"events": [], "exit": 1, "stderr": "boom"}])
+    c = client(agy)
+    text, _sid, _cost = c.call("п", mode="plan", role="reviewer", timeout=30)
+    meta = c.take_call_meta()
+    assert _is_quota_429(text, meta) and "reset at" not in text and "не назвал время сброса" in text
+    assert duo.parse_quota_reset(text) is None
+    assert "agy не назвал время сброса" in client(agy).quota_lines()[0]
+    agy.set_usage(("5h", 0.0, ""), ("weekly", 0.0, "2026-12-19T16:46:49Z"))
+    text2, _s2, _c2 = client(agy).call("п", mode="plan", role="reviewer", timeout=30)
+    assert "окно 5h, weekly исчерпано" in text2 and "reset at 2026-12-19T16:46:49Z" in text2
+
+
+def test_env_error_wins_over_exhausted_quota(agy):
+    """Вход в аккаунт сломан — это окружение (повтор бесполезен, ждать сброса тоже): проверка квоты не перебивает."""
+    agy.set_usage(*EXHAUSTED)
+    agy.set_runs([{"events": [], "exit": 1, "stderr": "authentication required: run agy login"}])
+    with pytest.raises(duo.EnvironmentProblem, match="agy отказал в запуске"):
+        client(agy).call("п", mode="plan", role="reviewer", timeout=30)
+
+
 def test_parse_usage_and_quota_lines(agy):
     groups = at.parse_usage("[route] noise\n" + json.dumps({"command": {"data": {"groups": [{
         "name": "G", "description": "Models: A, B", "buckets": [
@@ -837,6 +915,8 @@ argv = sys.argv[1:]
 if argv[:1] == ["models"]:
     sys.stdout.write(open(os.environ["FAKE_AGY_MODELS"]).read())
     sys.exit(0)
+if argv[:1] == ["usage"]:        # после отсечки по тишине транспорт сверяется с квотой: `agy usage` недоступен
+    sys.exit(1)
 child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
 open(os.environ["FAKE_AGY_CHILD"], "w").write(str(child.pid))
 print(json.dumps({"event": "init", "conversation_id": "c", "init": {}}), flush=True)

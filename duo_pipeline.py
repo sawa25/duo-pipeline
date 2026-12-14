@@ -2074,6 +2074,60 @@ def format_reset(epoch: float | None) -> str:
     loc = datetime.fromtimestamp(epoch).strftime("%H:%M %d.%m")
     return f"{utc} (локально {loc})"
 
+
+def format_duration(sec: float) -> str:
+    """Длительность для людей: «≈ 12 мин», «≈ 2 ч 45 мин», «≈ 3 сут 4 ч»."""
+    mins = max(0, int(round(sec / 60.0)))
+    if mins < 60:
+        return f"≈ {mins} мин"
+    hours, rest = divmod(mins, 60)
+    if hours < 48:
+        return f"≈ {hours} ч {rest:02d} мин"
+    days, hours = divmod(hours, 24)
+    return f"≈ {days} сут {hours} ч"
+
+
+def quota_resume_hint(cfg: dict, task: str, reset_at: float | None, now: float | None = None,
+                      lead: bool = True) -> str:
+    """Что делать после остановки по квоте и КОГДА (Н46 + длинные окна): текст для `halt`, `status` и отказа
+    `--wait-quota`. Вызывающий уже назвал время сброса, поэтому оно здесь не повторяется. Короткое окно
+    (≤ quota.max_wait_sec, обычно 5-часовое) — `run --resume --wait-quota` ждёт сам; длинное (недельное:
+    `--wait-quota` откажется ждать дольше потолка) — вручную после сброса либо надзор с auto_resume, который сам
+    возобновит после метки сброса; метки нет — решает человек. `lead=False` — без вводной «до сброса …»
+    (вызывающий сказал её сам: отказ `--wait-quota`)."""
+    q = quota_cfg(cfg)
+    if not reset_at:
+        return ("время сброса в ответе не названо — после ожидания продолжить вручную: "
+                f"`run --task {task} --resume` (если квота ещё не вернулась, серия встанет снова); "
+                "надзор остановку без метки сброса не возобновляет")
+    now = time.time() if now is None else now
+    wait = float(reset_at) + q["resume_margin_sec"] - now
+    if wait <= 0:
+        return f"сброс уже наступил: продолжить `run --task {task} --resume`"
+    left = f"до сброса {format_duration(wait)}. " if lead else ""
+    if wait <= q["max_wait_sec"]:
+        return (f"{left}Повторы до сброса бессмысленны — продолжить после него: "
+                f"`run --task {task} --resume --wait-quota` (сам дождётся сброса) либо надзор с "
+                f"supervisor.auto_resume=true (возобновит после сброса, не расходуя max_resumes)")
+    left = (f"до сброса {format_duration(wait)} — это дольше quota.max_wait_sec={q['max_wait_sec'] / 3600:.0f} ч "
+            f"(похоже на недельное окно), `--wait-quota` столько ждать откажется. ") if lead else ""
+    return (f"{left}Серия НЕ потеряна: артефакты и сессия исполнителя сохранены. Варианты: (1) оставить надзору — "
+            f"supervisor.auto_resume=true возобновит её сам после сброса, не расходуя max_resumes; (2) вручную после "
+            f"сброса: `run --task {task} --resume`; (3) запланировать этот запуск средствами ОС (at/cron/systemd-run) "
+            f"на время сброса (у службы урезан PATH — полные пути к duo/agy)")
+
+
+def quota_left(cfg: dict, task: str, reset_at: float | None, now: float | None = None) -> str:
+    """Короткая живая строка для `status`: сколько осталось до сброса (полные инструкции — в причине остановки)."""
+    if not reset_at:
+        return quota_resume_hint(cfg, task, None)
+    now = time.time() if now is None else now
+    wait = float(reset_at) + quota_cfg(cfg)["resume_margin_sec"] - now
+    if wait <= 0:
+        return f"сброс уже наступил — можно продолжать: `run --task {task} --resume`"
+    return f"до сброса {format_duration(wait)}"
+
+
 LIMIT_RETRY_HINT = (
     "\n\nПредыдущая попытка не уложилась в лимит вывода модели: рассуждения заняли весь бюджет токенов, "
     "до отчёта дело не дошло. Рассуждай КОРОТКО: не составляй черновик отчёта в рассуждениях, "
@@ -5070,9 +5124,7 @@ class Pipeline:
 
     def _quota_reason(self, e: QuotaExhaustedError) -> str:
         """Текст остановки по квоте провайдера: что случилось, когда сброс, как продолжить."""
-        return (f"{e}. Сброс квоты: {format_reset(e.reset_at)}. Повторы до сброса бессмысленны — продолжить после "
-                f"него: `run --task {self.task} --resume --wait-quota` (сам дождётся сброса) либо надзор с "
-                f"supervisor.auto_resume=true (возобновит после сброса, не расходуя max_resumes)")
+        return f"{e}. Сброс квоты: {format_reset(e.reset_at)}. {quota_resume_hint(self.cfg, self.task, e.reset_at)}"
 
     def _wait_quota_reset(self) -> None:
         """`run --resume --wait-quota` после остановки по квоте (Н46/Н58): дождаться сброса и продолжить.
@@ -5096,7 +5148,8 @@ class Pipeline:
             return
         if remain > q["max_wait_sec"]:
             sys.exit(f"ОТКАЗ: до сброса квоты {remain / 3600:.1f} ч (сброс: {format_reset(float(reset))}), это больше "
-                     f"quota.max_wait_sec={q['max_wait_sec']:.0f} с — ждать автоматически не буду. Решение за человеком.")
+                     f"quota.max_wait_sec={q['max_wait_sec']:.0f} с — ждать автоматически не буду. "
+                     f"{quota_resume_hint(self.cfg, self.task, float(reset), lead=False)}")
         log(self.task_dir, f"КВОТА: жду сброса до {format_reset(target)} (≈ {remain / 60:.0f} мин) — затем продолжу "
                            f"остановленный шаг; серия считается живой (держу .lock)")
         while remain > 0:
@@ -7714,8 +7767,9 @@ def cmd_status(cfg: dict, args) -> None:
         h = info["halt"]
         print(f"остановка: kind={h.get('kind')} phase={h.get('phase')} resumable={h.get('resumable')} — {info['stop_reason']}")
         if h.get("cause") == "quota":
-            print(f"причина: квота провайдера; сброс {format_reset(h.get('reset_at'))}; продолжить после сброса — "
-                  f"`duo run --task {args.task} --resume --wait-quota` (или надзор с auto_resume)")
+            reset_at = h.get("reset_at")
+            print(f"причина: квота провайдера; сброс {format_reset(reset_at)}; "
+                  f"{quota_left(cfg, args.task, float(reset_at) if reset_at else None)}")
     wait = waiting_info(st)
     if wait and (wait["phase"] != "done" or wait["min"] < 24 * 60):     # давно закрытые серии не шумим
         age = format_wait_age(wait["min"])

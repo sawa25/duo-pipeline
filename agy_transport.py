@@ -512,15 +512,18 @@ class AgyClient:
             for b in g["buckets"]:
                 mark = f"{b['remaining'] * 100:.0f}%"
                 if b["remaining"] <= 0.005:
-                    mark += f" — ИСЧЕРПАНО до {b['reset_iso']}"
+                    mark += f" — ИСЧЕРПАНО до {b['reset_iso']}" if b["reset_iso"] else " — ИСЧЕРПАНО (agy не назвал время сброса)"
                 parts.append(f"{b['window']} {mark}")
             lines.append(f"квота «{g['name']}»: " + ", ".join(parts))
         return lines
 
-    def _quota_text(self, slug: str, err: str) -> str | None:
+    def _quota_text(self, slug: str, err: str, force: bool = False) -> str | None:
         """Ошибка вызова похожа на квоту → сверка с `agy usage --json`: исчерпанное окно группы модели даёт текст
-        «API Error: 429 usage limit reached … reset at <ISO>» (его разбирает классификатор пайплайна); иначе None."""
-        if not QUOTA_HINT_RE.search(err or ""):
+        «API Error: 429 usage limit reached … reset at <ISO>» (его разбирает классификатор пайплайна); иначе None.
+        `force` — не требовать намёка на квоту в тексте ошибки: настоящий CLI при исчерпании окна не обязан сказать
+        об этом словами (падает без result-событием, молчит до отсечки по тишине, отдаёт ERROR без текста), а при
+        исчерпанном окне группы любой вызов её модели заведомо не пройдёт — решает снимок `agy usage`, а не текст."""
+        if not force and not QUOTA_HINT_RE.search(err or ""):
             return None
         if slug.lower().startswith("glm-"):
             # модели z.ai вне подписки Antigravity: в `agy usage` у них группы нет (зря гонять CLI с его
@@ -537,8 +540,24 @@ class AgyClient:
             return None
         last = max(dead, key=lambda b: b["reset_epoch"] or 0.0)
         wins = ", ".join(b["window"] for b in dead)
-        return (f"API Error: 429 usage limit reached ({g['name']}: окно {wins} исчерпано; agy: {err[:120].strip()}). "
-                f"Your limit will reset at {last['reset_iso']}")
+        said = (err or "").strip()[:120] or "без пояснения"
+        # у исчерпанного окна `5h` agy может не называть `reset_time` (замер 14.12.2026): метки нет — так и пишем,
+        # а не «reset at » с пустотой; пайплайн остановится без времени сброса (решает человек)
+        when = (f"Your limit will reset at {last['reset_iso']}" if last["reset_iso"]
+                else "agy не назвал время сброса окна")
+        return f"API Error: 429 usage limit reached ({g['name']}: окно {wins} исчерпано; agy: {said}). {when}"
+
+    def _quota_exit(self, meta: dict, slug: str, err: str, conv: str | None, cost: float):
+        """Неуспешный вызов (`status=ERROR`, падение без result-события, отсечка по тишине) при исчерпанном окне
+        квоты группы модели — НЕ транспортный сбой: вместо исключения отдаётся текст «API Error: 429 usage limit
+        reached … reset at …», по которому пайплайн останавливается со временем сброса (halt `transport`/`cause=quota`,
+        без пауз-повторов и без расхода `max_resumes` надзора). None — квота в порядке/неизвестна: ошибка прежняя."""
+        text = self._quota_text(slug, err, force=True)
+        if not text:
+            return None
+        meta["is_error"] = True
+        meta["api_error_status"] = 429
+        return text, conv, cost
 
     # --- права и параметры вызова ---
 
@@ -933,6 +952,11 @@ class AgyClient:
         stderr = run["stderr"].strip()
         if run["idle_killed"] and res is None:
             ledger("idle_kill")
+            # CLI, упёршийся в исчерпанное окно квоты, может молча ждать сброса (или повторять запрос) — тишина до
+            # отсечки; повторы по 30/60/120 с тут бесполезны: сверяемся со снимком квоты
+            quota = self._quota_exit(meta, slug, f"тишина потока {idle:g} с (процесс убит по отсечке)", conv, cost)
+            if quota:
+                return quota
             raise core.ClaudeTransportError(
                 f"таймаут неактивности {idle:g}s (нет событий stream-json от agy; процесс убит)",
                 session_id=conv, cost=cost)
@@ -941,6 +965,9 @@ class AgyClient:
             if ENV_ERROR_RE.search(stderr):
                 # плохой флаг/настройка/вход в аккаунт: повтор упадёт так же — это окружение, а не транспорт
                 raise core.EnvironmentProblem(f"agy отказал в запуске (rc={run['rc']}): {stderr[:300]}")
+            quota = self._quota_exit(meta, slug, stderr, conv, cost)       # упал из-за квоты, не сказав об этом словами
+            if quota:
+                return quota
             raise core.ClaudeTransportError(f"agy завершился без result-события (rc={run['rc']}): {stderr[:300]}",
                                             session_id=conv, cost=cost)
         status = str(res.get("status") or "")
@@ -982,15 +1009,17 @@ class AgyClient:
             meta["is_error"] = True
             meta["api_error_status"] = int(m.group(1)) if m else None
             ledger("result_error")
-            quota = self._quota_text(slug, err)
+            quota = self._quota_exit(meta, slug, err, conv, cost)
             if quota:
-                meta["api_error_status"] = 429
-                return quota, conv, cost
+                return quota
             return f"API Error: {err or 'agy вернул status=ERROR без текста ошибки'}", conv, cost
         if resp.strip():
             ledger("result")
             return resp, conv, cost
         ledger("result_error")
+        quota = self._quota_exit(meta, slug, err, conv, cost)
+        if quota:
+            return quota
         hint = " (ждёт разрешения/ввода — см. expert.agy.executor_args/reviewer_access)" if status == "WAITING" else ""
         raise core.ClaudeTransportError(f"agy завершился со статусом {status}{hint}: {err[:200]}",
                                         session_id=conv, cost=cost)

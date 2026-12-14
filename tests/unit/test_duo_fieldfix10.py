@@ -291,7 +291,8 @@ def test_pipeline_quota_halts_transport_with_cause_and_reset(tmp_path: Path, mon
     assert h["resumable"] is True and st["quota_halts"] == 1
     assert st["spent_usd"] == pytest.approx(0.7)                        # цена попытки в бюджете (Н42)
     assert not list(td.glob("rev*_plan.md")) and st.get("verdicts", []) == []
-    assert "Сброс квоты" in st["stop_reason"] and "--wait-quota" in st["stop_reason"]
+    # текст зависит от «сейчас» относительно метки (ветки — в test_duo_quota_hint.py): тут — что он есть и ведёт к resume
+    assert "Сброс квоты" in st["stop_reason"] and "--resume" in st["stop_reason"]
     assert st["review_aborted"]["count"] == 1                          # Н49: оборванное ревью учтено
 
 
