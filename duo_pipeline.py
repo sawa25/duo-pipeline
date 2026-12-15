@@ -243,6 +243,14 @@ DEFAULTS = {
         "prices": [],                       # переопределения режима; общий справочник — expert.prices
         "budget_usd": None,
     },
+    # маршрутизация харнессов (docs/CHEATSHEET-CONTROL.md, «Маршрутизация»): разным участникам серии — разные модели
+    # из разных харнессов (claude CLI и agy). Пусто — серии идут по прежним правилам (режимы duo/pair на claude).
+    # Только для НОВЫХ серий сценариев pair|duo; схема — routing.py (targets/pair/duo, version, enabled).
+    "routing": {},
+    # машинные профили запуска (слои инструмента и пользователя; проектный слой этот ключ НЕ задаёт): имя →
+    # {"driver": "claude", "claude_config_dir"?, "claude_bin"?} | {"driver": "agy", "command"?}. Встроенные
+    # профили `claude` и `agy` существуют всегда — их параметры берутся из claude_config_dir/claude_bin/expert.agy
+    "profiles": {},
     # параллельные серии (git.isolation=worktree): защита от пересечения зон записи
     "parallel": {
         "shared_ok": [],                # globs «горячих» файлов, пересечение по которым не блокирует
@@ -832,6 +840,16 @@ def role_effort(cfg: dict, alias: str) -> str:
     return val if val in EFFORT_LEVELS else ""
 
 
+def assignment_fingerprint(asg: dict) -> str:
+    """Отпечаток назначения routed-плана (драйвер, профиль, модель, эффективный effort, стиль, фактическая модель):
+    входит в ключ кэша раундов дуэта (Н47) и в сообщения о дрейфе. Запрошенный effort и цель не входят."""
+    import hashlib
+    res = asg.get("resolved") if isinstance(asg.get("resolved"), dict) else {}
+    body = {"driver": asg.get("driver"), "profile": asg.get("profile"), "model": asg.get("model"),
+            "effort": asg.get("effort") or "", "style": asg.get("style") or "persona", "resolved": res.get("model")}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+
+
 def model_drift(cfg: dict, aliases: list[str]) -> list[str]:
     """Расхождения «ожидаемая модель (model_expect) ↔ фактическая в профиле» для используемых алиасов.
     Профиль — часть стенда, а не репозитория: после выхода новой модели один стенд обновили, другой
@@ -949,6 +967,11 @@ class EnvironmentProblem(RuntimeError):
     переводит её в halt kind=env: надзор такие остановки не возобновляет (только алерт)."""
 
 
+class RoutingError(EnvironmentProblem):
+    """Маршрутизация не может назначить вызов (нет назначения для участника/нет разрешённой модели/план повреждён).
+    Это ошибка конфигурации/плана, а не сбой модели: повторы бессмысленны, тихой подстановки другой модели нет."""
+
+
 def claude_executable(cfg: dict) -> str:
     """Что запускать как `claude`: `claude_bin` конфига (имя или путь, `~` раскрывается) либо `claude`."""
     return os.path.expanduser(str(cfg.get("claude_bin") or "claude"))
@@ -1047,22 +1070,87 @@ def _user_config_path() -> Path:
     return Path(base) / "duo-pipeline" / "config.json"
 
 
+# служебные ключи cfg, которые ставит ТОЛЬКО load_config: из слоёв файлов они вырезаются (слой не может подменить
+# снимок машинного слоя или признак «проектный profiles проигнорирован»)
+RESERVED_CFG_KEYS = ("_machine_launch", "_profiles_project_ignored")
+
+
+def machine_snapshot(cfg: dict) -> dict:
+    """Снимок параметров запуска из МАШИННОГО слоя (инструмент + пользователь, без проектного): claude_bin,
+    claude_config_dir, expert.agy, profiles, claude_env_plan/full. Профили routed-серий собираются только из него:
+    проект не может подменить исполняемый файл/профиль CLI/команду agy своим `.duo/config.json`. `profiles`
+    хранится как есть (тип проверяется лениво — routing.profiles_problems)."""
+    expert = cfg.get("expert") if isinstance(cfg.get("expert"), dict) else {}
+    agy = expert.get("agy") if isinstance(expert.get("agy"), dict) else {}
+    cdir = cfg.get("claude_config_dir")
+    if isinstance(cdir, str):
+        cdir = os.path.expandvars(os.path.expanduser(cdir))
+
+    def _dict(v) -> dict:
+        return json.loads(json.dumps(v)) if isinstance(v, dict) else {}
+
+    return {"claude_bin": cfg.get("claude_bin"), "claude_config_dir": cdir, "agy": _dict(agy),
+            "profiles": json.loads(json.dumps(cfg.get("profiles"))),
+            "claude_env_plan": _dict(cfg.get("claude_env_plan")), "claude_env_full": _dict(cfg.get("claude_env_full"))}
+
+
+def _routing_targets_replace(cfg: dict, layer: dict) -> None:
+    """Слой заменяет цель routing.targets.<имя> ЦЕЛИКОМ (а не сливает по полям: model/effort цели из разных слоёв
+    дали бы цель, которой никто не писал). Только если и слой, и cfg держат dict (иначе исключений нет — ошибку типа
+    выдаст ленивая routing.routing_problems)."""
+    lr, cr = layer.get("routing"), cfg.get("routing")
+    if isinstance(lr, dict) and isinstance(cr, dict) and isinstance(lr.get("targets"), dict) \
+            and isinstance(cr.get("targets"), dict):
+        for name in lr["targets"]:
+            cr["targets"].pop(name, None)
+
+
 def load_config(path: Path | None, repo: Path | str | None = None) -> dict:
     """Четырёхслойная сборка cfg (R2): DEFAULTS ← <инструмент>/config.json ← пользовательский слой
     (`_user_config_path`, машинный) ← <repo>/.duo/config.json. Слои deep_merge'ятся (списки замещаются
     целиком), пути раскрываются (~/$VAR); проектный слой сильнее машинного.
-    `_project_config_path` / `_user_config_path` — пути слоёв, если файлы существуют (иначе None)."""
+    `_project_config_path` / `_user_config_path` — пути слоёв, если файлы существуют (иначе None).
+    Маршрутизация: после слоёв инструмента и пользователя снимается `_machine_launch` (machine_snapshot), проектный
+    `profiles` отбрасывается (признак `_profiles_project_ignored`), служебные ключи из слоёв вырезаются. Исключений
+    по содержимому `routing`/`profiles` здесь нет — типы проверяются лениво."""
     cfg = json.loads(json.dumps(DEFAULTS))  # deep copy
     project_path = Path(repo).resolve() / ".duo" / "config.json" if repo is not None else None
     user_path = _user_config_path()
-    for layer in (path, user_path, project_path):
+    machine: dict | None = None
+    profiles_ignored = False
+    for i, layer in enumerate((path, user_path, project_path)):
         user = _read_json_layer(Path(layer) if layer is not None else None)
         if user:
+            for key in RESERVED_CFG_KEYS:
+                user.pop(key, None)
+            if i == 2 and "profiles" in user:
+                user.pop("profiles")
+                profiles_ignored = True
+            _routing_targets_replace(cfg, user)
             deep_merge(cfg, user)
+        if i == 1:
+            machine = machine_snapshot(cfg)
     cfg["_project_config_path"] = str(project_path) if project_path and project_path.exists() else None
     cfg["_user_config_path"] = str(user_path) if user_path.exists() else None
     _expand_cfg_paths(cfg)
+    cfg["_machine_launch"] = machine
+    if profiles_ignored:
+        cfg["_profiles_project_ignored"] = True
     return cfg
+
+
+def routing_modules():
+    """(routing, core): ленивый импорт соседнего модуля routing.py (как agy_transport/dashboard). `core` — модуль
+    duo_pipeline, который routing получает аргументом (тесты грузят оркестратор через importlib — прямого
+    `import duo_pipeline` из соседнего модуля нет)."""
+    if str(SCRIPT_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPT_DIR))
+    import routing
+    core = sys.modules.get(__name__)
+    if core is None:                           # модуль загружен без регистрации в sys.modules
+        import types
+        core = types.SimpleNamespace(**globals())
+    return routing, core
 
 
 def deep_merge(base: dict, extra: dict) -> None:
@@ -1362,6 +1450,9 @@ class ClaudeGlm:
         """
         alias = model or (role_model(self.cfg, role, persona) if role else self.model)
         effort = effort if effort in EFFORT_LEVELS else role_effort(self.cfg, alias)
+        # итог ПРЕДЫДУЩЕГО вызова потока не должен просочиться в этот (диспетчер маршрутизации читает meta и после
+        # неудачного старта процесса); attempt_* — фактические параметры попытки (аддитивно, читает только диспетчер)
+        self._tls.meta = {"attempt_model": alias, "attempt_effort": effort}
         cmd = [claude_executable(self.cfg), "-p"]
         deny = executor_deny_rules(self.cfg) if mode == "full" else []
         if deny:
@@ -1412,7 +1503,7 @@ class ClaudeGlm:
         # достоверен только в result-событии.
         meta: dict = {"stop_reason": None, "is_error": False, "api_error_status": None, "subtype": None,
                       "terminal_reason": None, "num_turns": None, "thinking_chars": 0, "messages": 0,
-                      "thinking_tokens_peak": 0, "tail_msgs": []}
+                      "thinking_tokens_peak": 0, "tail_msgs": [], "attempt_model": alias, "attempt_effort": effort}
         seen_msg: set[str] = set()
         self._tls.meta = meta
         last_activity = time.time()
@@ -1846,6 +1937,13 @@ OVERSEER_RULES = """Правила надсмотрщика (строго):
 - Не выдумывай факты: не можешь проверить — пометь «не проверено».
 - Различай: блокер (нельзя принимать), существенное (нужно поправить), косметика (можно отметить)."""
 
+# маршрутизация: участник на другом харнессе (agy) не знает слов «Read/Grep/Glob»/«ExitPlanMode» — для него те же
+# правила без словаря claude CLI. Подмена точных констант: байты промптов claude-участников и legacy-серий прежние
+# (проверяет golden-тест), а `replace` на изменённый исходник даёт заметный провал теста нейтрализации.
+OVERSEER_TOOLS_CLAUDE = "Только читаешь репозиторий (Read/Grep/Glob) и рассуждаешь."
+OVERSEER_TOOLS_NEUTRAL = "Только читаешь репозиторий доступными тебе инструментами чтения и рассуждаешь."
+OVERSEER_RULES_NEUTRAL = OVERSEER_RULES.replace(OVERSEER_TOOLS_CLAUDE, OVERSEER_TOOLS_NEUTRAL)
+
 # plan-policy (опционально, review.plan_policy="triage"; по умолчанию "legacy" —
 # все промпты байт-в-байт прежние): фаза plan судится по БЛОКЕРАМ, а не по числу
 # замечаний. Мотив — серия ingestclient: 9 из 10 ревью = REVISE по замечаниям,
@@ -1869,6 +1967,13 @@ PLAN_POLICY_CHAIRMAN_BLOCK = """
 8. «Сводка для исполнителя»: при REVISE — блокеры отдельно от эррат. При ACCEPT вместо «правок не требуется» выведи готовый блок `## Эрраты к плану` (заголовок СТРОГО такой, на своей строке; затем нумерованный список: `Е№ (серьёзность)`: координаты / что дописать или РЕШЕНИЕ / что заменяет; без заголовков уровня `##` и выше внутри блока) — оркестратор дословно допишет его в конец плана перед имплементацией; без этого блока эрраты потеряются. Блок эррат — ПОСЛЕДНИЙ раздел отчёта: после списка только машинная строка VERDICT (самопроверку, оговорки и «где я могу ошибаться» пиши выше, в разделах 0–3, — всё после списка в план не переносится).
 9. Если ответ участника — заглушка (нет анализа и/или STANCE; упоминание ExitPlanMode или файла в `/plans/`), напиши в отчёте «ответ участника (раунд N) утрачен» и не опирайся на его пересказ.
 """
+
+# то же для правила 9 политики triage (председатель-agy при routing): заглушка claude — ExitPlanMode/plan-файл; у agy её нет
+PLAN_RULE9_CLAUDE = ("9. Если ответ участника — заглушка (нет анализа и/или STANCE; упоминание ExitPlanMode или файла "
+                     "в `/plans/`), напиши")
+PLAN_RULE9_NEUTRAL = ("9. Если ответ участника — заглушка (нет анализа и/или STANCE; пустой или служебный ответ), "
+                      "напиши")
+PLAN_POLICY_CHAIRMAN_BLOCK_NEUTRAL = PLAN_POLICY_CHAIRMAN_BLOCK.replace(PLAN_RULE9_CLAUDE, PLAN_RULE9_NEUTRAL)
 
 # Правила исполнителя при правке плана (только review.plan_policy="triage").
 # Мотив — ingestclient v10→v12: исполнитель отвечал на каждый блокер вставками в
@@ -2010,6 +2115,83 @@ TRANSIENT_API_RE = re.compile(
     re.IGNORECASE)
 # Н47: кэш завершённых раундов дуэта (в transcripts/ — оттуда его не подбирают ни git-гварды, ни коммиты)
 ROUNDS_CACHE_NAME = "_review_rounds.json"
+# версия АЛГОРИТМА ключа кэша раундов (входит в хэш): кэш, записанный по старому алгоритму, ключом не совпадёт и
+# будет проигнорирован (единовременный пересчёт). Формат файла (`"v": 1`) не менялся
+ROUNDS_KEY_VERSION = 2
+# версия ФАКТИЧЕСКИ исполняемых шаблонов R1–R3 (тексты промптов раундов): правишь шаблон — бампай, иначе раунды,
+# оплаченные по старому тексту, подхватятся после `--resume`
+PROMPT_TEMPLATE_REV = 1
+# отпечаток состояния дерева (вход ключа кэша раундов): потолок размера файла и всего диффа, блок потокового хэша
+TREE_FP_MAX_FILE = 256 * 1024 * 1024
+TREE_FP_MAX_DIFF = 256 * 1024 * 1024
+TREE_FP_CHUNK = 1 << 20
+
+
+def tree_fingerprint(repo: Path, artifacts_rel: str = "") -> str | None:
+    """Н47: sha256 состояния рабочего дерева ВНЕ каталога артефактов серии — HEAD, дифф отслеживаемых файлов
+    (`git diff HEAD --binary`) и СОДЕРЖИМОЕ неотслеживаемых (`git ls-files -o --exclude-standard -z`). Каталог
+    артефактов исключается буквальным pathspec'ом (`:(exclude,literal)`): state.json, логи и транскрипты меняются
+    при каждом шаге серии, а имена со `[`/`*` не должны исключать посторонние файлы. Ссылки хэшируются по тексту
+    ссылки (без перехода по ней); файл крупнее TREE_FP_MAX_FILE, дифф крупнее TREE_FP_MAX_DIFF, не-файл в списке git
+    или любая ошибка git — None (отпечаток недоступен: кэш раундов в этом ревью не переиспользуется — безопасная
+    сторона). Поля кодируются «длина + байты»: имена с переводом строки/нулями не склеиваются."""
+    import hashlib
+    h = hashlib.sha256()
+
+    def add(b: bytes) -> None:
+        h.update(len(b).to_bytes(8, "big"))
+        h.update(b)
+
+    excl = f":(exclude,literal){artifacts_rel.strip('/')}" if artifacts_rel.strip("/") else None
+    pathspec = ["--", ".", *([excl] if excl else [])]
+    try:
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, timeout=60)
+        if head.returncode != 0:
+            return None
+        add(head.stdout.strip())
+        proc = subprocess.Popen(["git", "diff", "HEAD", "--binary", *pathspec], cwd=repo,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        total = 0
+        try:
+            while True:
+                chunk = proc.stdout.read(TREE_FP_CHUNK)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > TREE_FP_MAX_DIFF:
+                    proc.kill()
+                    return None
+                add(chunk)
+        finally:
+            proc.stdout.close()
+            rc = proc.wait()
+        if rc != 0:
+            return None
+        add(b"--untracked--")
+        ls = subprocess.run(["git", "ls-files", "-o", "--exclude-standard", "-z", *pathspec], cwd=repo,
+                            capture_output=True, timeout=120)
+        if ls.returncode != 0:
+            return None
+        for raw in sorted(x for x in ls.stdout.split(b"\0") if x):
+            path = Path(os.fsdecode(raw))
+            full = repo / path
+            add(raw)
+            st = os.lstat(full)
+            if os.path.islink(full):
+                add(b"L" + os.readlink(full).encode("utf-8", "surrogateescape"))
+            elif os.path.isfile(full):
+                if st.st_size > TREE_FP_MAX_FILE:
+                    return None
+                fh = hashlib.sha256()
+                with open(full, "rb") as f:
+                    for block in iter(lambda: f.read(TREE_FP_CHUNK), b""):
+                        fh.update(block)
+                add(b"F" + fh.digest())
+            else:
+                return None                      # FIFO/сокет/устройство: содержимого нет, читать нельзя
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return h.hexdigest()
 
 FAILURE_CLASSES = ("output_limit", "quota", "transient", "api_error", "stub", "format")
 
@@ -2956,6 +3138,7 @@ class DuoReviewer:
         self.t = transport
         self.task_dir = task_dir
         self.repo = repo
+        self.routing: dict | None = None    # план прогона routed-серии (routing.py): поучастниковые драйвер/стиль/effort
         self.transcripts = task_dir / "transcripts"
         self.transcripts.mkdir(exist_ok=True)
         self.spent = 0.0
@@ -3019,13 +3202,70 @@ class DuoReviewer:
             return ""
         return str(self.__dict__.get("agy_mode") or "expert")
 
-    def _stub_retry_suffix(self) -> str:
-        """Приписка к повтору после заглушки: у claude — про ExitPlanMode/plan-файл, у agy (expert/gemini/pair2) — нейтральная."""
-        return EXPERT_STUB_RETRY_SUFFIX if self.__dict__.get("expert_mode") else REVIEWER_STUB_RETRY_SUFFIX
+    # --- маршрутизация: назначение, драйвер и словарь инструментов — ПО УЧАСТНИКУ (persona="" — председатель) ---
+
+    def _assignment(self, persona: str = "") -> dict | None:
+        """Назначение участника из плана прогона (`reviewer:<persona>` либо `chairman`); None — серия не routed либо
+        участника в плане нет (вызов модели тогда откажется RoutingError — подстановок нет)."""
+        plan = self.__dict__.get("routing")
+        if not isinstance(plan, dict):
+            return None
+        a = (plan.get("assignments") or {}).get(f"reviewer:{persona}" if persona else "chairman")
+        return a if isinstance(a, dict) else None
+
+    def _agy_driven(self, persona: str = "") -> bool:
+        """Участник идёт на харнессе agy: routed — по драйверу его назначения; legacy — по режиму серии."""
+        if self.__dict__.get("routing") is not None:
+            a = self._assignment(persona)
+            return bool(a) and a.get("driver") == "agy"
+        return bool(self.__dict__.get("expert_mode"))
+
+    def _neutral_vocab(self, persona: str = "") -> bool:
+        """Нужны ли тексты без словаря claude CLI (Read/Grep/Glob, ExitPlanMode): только участник routed-серии на agy;
+        legacy-серии (в т.ч. expert/gemini/pair2) сохраняют прежние байты промптов."""
+        return self.__dict__.get("routing") is not None and self._agy_driven(persona)
+
+    def _overseer_rules(self, persona: str = "") -> str:
+        return OVERSEER_RULES_NEUTRAL if self._neutral_vocab(persona) else OVERSEER_RULES
+
+    def _stub_retry_suffix(self, persona: str = "") -> str:
+        """Приписка к повтору после заглушки: у claude — про ExitPlanMode/plan-файл, у agy (expert/gemini/pair2 либо
+        участник routed-серии на agy) — нейтральная."""
+        return EXPERT_STUB_RETRY_SUFFIX if self._agy_driven(persona) else REVIEWER_STUB_RETRY_SUFFIX
+
+    def _limit_fix_hint(self, persona: str = "") -> str:
+        """Что править, если ответ не умещается в лимит вывода и после понижения effort."""
+        a = self._assignment(persona)
+        if a is not None:
+            if a.get("driver") == "agy":
+                return (f"Понизь effort цели {a.get('target')!r} в routing.targets (или сократи контекст-пак), затем "
+                        f"`run --resume --rebuild-routing`")
+            return (f"Понизь effort цели {a.get('target')!r} в routing.targets либо подними "
+                    f"CLAUDE_CODE_MAX_OUTPUT_TOKENS в claude_env_plan, затем `run --resume --rebuild-routing`")
+        if self.__dict__.get("expert_mode"):
+            return (f"Понизь `{self._agy_mode()}.reviewer.effort` в .duo/config.json (или сократи контекст-пак), затем "
+                    "`run --resume`")
+        return ("Понизь effort роли в .duo/config.json (`effort.opus: medium`) или подними "
+                "CLAUDE_CODE_MAX_OUTPUT_TOKENS в claude_env_plan, затем `run --resume`")
 
     def _limit_retry_extra(self, persona: str) -> dict:
         """Параметры повтора после output_limit: effort на ступень ниже + лимит вывода не ниже 64000
-        (если claude_env_plan его уже не задаёт). Без записи effort для алиаса (дефолт CLI) — medium."""
+        (если claude_env_plan его уже не задаёт). Без записи effort для алиаса (дефолт CLI) — medium.
+        Routed: ступень ниже ОТ ЗАКРЕПЛЁННОГО в плане эффективного effort назначения (а не от живого конфига);
+        лимит вывода — только для claude и по claude_env_plan профиля назначения."""
+        asg = self._assignment(persona)
+        if asg is not None:
+            extra = {"effort": lower_effort(str(asg.get("effort") or ""))}
+            if asg.get("driver") == "claude":
+                pool = getattr(self.t, "pool", None)
+                pcfg = pool.cfg_for(asg["profile"]) if pool is not None else self.cfg
+                try:
+                    cur = int((pcfg.get("claude_env_plan") or {}).get("CLAUDE_CODE_MAX_OUTPUT_TOKENS") or 0)
+                except (TypeError, ValueError):
+                    cur = 0
+                if cur < 64000:
+                    extra["env_extra"] = {"CLAUDE_CODE_MAX_OUTPUT_TOKENS": "64000"}
+            return extra
         if self.__dict__.get("expert_mode"):
             # agy: уровень берётся из <режим>.reviewer.effort (не из профиля claude), лимита вывода CLAUDE_CODE_* нет —
             # транспорт выбирает slug ряда с уровнем ниже (claude-opus-5-5-medium → …-low)
@@ -3074,7 +3314,7 @@ class DuoReviewer:
             self._bump("limit_retries")
             retry_prompt, extra = prompt + LIMIT_RETRY_HINT, self._limit_retry_extra(persona)
         elif kind != "api_error":
-            retry_prompt = prompt + self._stub_retry_suffix()
+            retry_prompt = prompt + self._stub_retry_suffix(persona)
         text2, _, cost2 = self._transport_retry(
             lambda: self.t.call(retry_prompt, mode="plan", timeout=timeout, cwd=self.repo,
                                 role="reviewer", persona=persona, **extra), tag)
@@ -3241,10 +3481,7 @@ class DuoReviewer:
                 limit_n += 1
                 if limit_n > OUTPUT_LIMIT_MAX_RETRIES:
                     self._acc(total_cost)
-                    fix = (f"Понизь `{self._agy_mode()}.reviewer.effort` в .duo/config.json (или сократи контекст-пак), затем "
-                           "`run --resume`" if self.__dict__.get("expert_mode") else
-                           "Понизь effort роли в .duo/config.json (`effort.opus: medium`) или подними "
-                           "CLAUDE_CODE_MAX_OUTPUT_TOKENS в claude_env_plan, затем `run --resume`")
+                    fix = self._limit_fix_hint(persona)
                     raise ReviewIncompleteError(
                         f"{who}: ответ не умещается в лимит вывода модели (рассуждения съедают бюджет токенов; "
                         f"повтор с пониженным effort тоже не помог). {fix}", kind="review_incomplete",
@@ -3270,7 +3507,7 @@ class DuoReviewer:
             if kind == "api_error":
                 prompt = chairman_prompt           # ошибка API — не формат: приписка про отчёт неуместна
             elif kind == "stub":
-                prompt = chairman_prompt + self._stub_retry_suffix()
+                prompt = chairman_prompt + self._stub_retry_suffix(persona)
             else:
                 snippet = report.strip()[:200]
                 prompt = chairman_prompt + (
@@ -3315,7 +3552,7 @@ class DuoReviewer:
 
 {member['identity']}
 
-{OVERSEER_RULES}
+{self._overseer_rules(member.get('name', ''))}
 
 Объект ревью: `{artifact_rel}` (фаза: {phase}). Прочитай его целиком.
 Исходная задача (контекст):
@@ -3341,7 +3578,7 @@ CONFIDENCE: high | med | low
 
 {member['identity']}
 
-{OVERSEER_RULES}
+{self._overseer_rules(member.get('name', ''))}
 
 Объект ревью: `{artifact_rel}` (фаза: {phase}). Ниже — контекст-пак итерации (полные тексты затронутых файлов, unified diff остального, пометки «прочитай в репо» для не влезевшего в кап). Право дочитывать репозиторий полностью сохраняется.
 Исходная задача (контекст):
@@ -3614,10 +3851,12 @@ STANCE: {sb}
 
     # --- общие куски отчёта rev-формата: председатель (дуэт) и единственный проверяющий (pair) ---
 
-    def _checks_blocks(self, phase: str, artifact_rel: str) -> str:
+    def _checks_blocks(self, phase: str, artifact_rel: str, persona: str = "") -> str:
         """Чек-листы фазы и политики приёмки (commit_plan, plan triage, impl strict): ВНЕ
         замороженного формата отчёта, до абзаца «Правила». Общие для председателя дуэта и
-        единственного проверяющего режима pair — вердикт и требования к отчёту одни и те же."""
+        единственного проверяющего режима pair — вердикт и требования к отчёту одни и те же.
+        persona — чей это промпт (пусто — председатель): у участника routed-серии на agy правило 9 triage без
+        словаря claude (ExitPlanMode)."""
         commit_plan_check = ""
         if phase == "impl":
             commit_plan_check = """
@@ -3628,7 +3867,8 @@ STANCE: {sb}
         impl_policy_check = IMPL_POLICY_CHAIRMAN_BLOCK if (phase == "impl" and impl_strict_enabled(self.cfg)) else ""
         plan_policy_check = ""
         if self._plan_triage_on(phase):
-            plan_policy_check = PLAN_POLICY_CHAIRMAN_BLOCK + plan_size_trend(self.repo, artifact_rel)
+            block = PLAN_POLICY_CHAIRMAN_BLOCK_NEUTRAL if self._neutral_vocab(persona) else PLAN_POLICY_CHAIRMAN_BLOCK
+            plan_policy_check = block + plan_size_trend(self.repo, artifact_rel)
         return f"{commit_plan_check}{plan_policy_check}{impl_policy_check}"
 
     @staticmethod
@@ -3728,7 +3968,7 @@ VERDICT: REVISE"""
 
 {member['identity']}
 
-{OVERSEER_RULES}
+{self._overseer_rules(member.get('name', ''))}
 
 {PAIR_REVIEWER_RULES}
 
@@ -3742,11 +3982,20 @@ VERDICT: REVISE"""
 {member['fmt_standalone']}
 
 {self._report_format_block(artifact_rel, phase, single=True)}
-{self._checks_blocks(phase, artifact_rel)}
+{self._checks_blocks(phase, artifact_rel, member.get('name', ''))}
 {self._report_rules(single=True)}"""
 
+    def _reviewer_access(self, section: str = "") -> str:
+        """Политика доступа проверяющего agy: routed — из плана прогона (закреплена при старте серии), legacy — из секции
+        режима (`<режим>.agy.reviewer_access`)."""
+        plan = self.__dict__.get("routing")
+        if isinstance(plan, dict):
+            return str((plan.get("access") or {}).get("agy_reviewer") or "files")
+        return str(expert_cfg(self.cfg, section or self._agy_mode() or "expert")["agy"].get("reviewer_access") or "files")
+
     def _build_expert_prompt(self, *, member: dict, artifact_rel: str, phase: str, task_text: str,
-                             rejected: str = "", pack: str | None = None, errata_block: str = "") -> str:
+                             rejected: str = "", pack: str | None = None, errata_block: str = "",
+                             section: str = "") -> str:
         """Промпт проверяющего режимов на agy. В отличие от `_build_single_prompt` рассчитан на модель нового
         поколения: короткая роль без персонажа (personas/expert.md | gemini.md | pair2.md), XML-секции,
         СТАТИЧНЫЙ префикс (роль, классы находок) — для кэша промпта, данные (задание, пак, антиповторы) — после
@@ -3754,8 +4003,10 @@ VERDICT: REVISE"""
         требований перепроверять себя. Формат rev-отчёта, чек-листы и политики приёмки — те же, что у pair:
         на них завязан разбор вердикта и эрраты плана. Режимы gemini (Carbon) и pair2 (Neon) собираются иначе — см.
         `_build_gemini_prompt`: инструкция-якорь «опираясь на всё выше», положительные формулировки и итоговые
-        ограничения ПОСЛЕДНИМ блоком (рекомендации Google по промптам Gemini 4)."""
-        gemini = self._agy_mode() in GEMINI_STYLE_MODES
+        ограничения ПОСЛЕДНИМ блоком (рекомендации Google по промптам Gemini 4).
+        section — стиль промпта (`expert`|`gemini`|`pair2`): routed-серия задаёт его поучастнику; пусто — режим серии."""
+        section = section or self._agy_mode() or "expert"
+        gemini = section in GEMINI_STYLE_MODES
         rejected_block = ""
         if rejected:
             # Gemini плохо держит широкие запреты — для него то же правило сформулировано положительно
@@ -3773,8 +4024,7 @@ VERDICT: REVISE"""
                           f"можно.\n\n{pack}\n</context_pack>\n\n")
         method = member["plan"] if phase == "plan" else member["impl"]
         task_block = task_for_prompt(task_text, path_hint=str(self.task_dir / "task.md"))
-        access = EXPERT_ACCESS_NOTES.get(
-            str(expert_cfg(self.cfg, self._agy_mode() or "expert")["agy"].get("reviewer_access") or "files"), "")
+        access = EXPERT_ACCESS_NOTES.get(self._reviewer_access(section), "")
         access_block = f"<access>\n{access}\n</access>\n\n" if access else ""
         if gemini:
             return self._build_gemini_prompt(
@@ -3803,7 +4053,7 @@ VERDICT: REVISE"""
 {pack_block}{rejected_block}Объект ревью: `{artifact_rel}` (фаза: {phase}). Прочитай его целиком и проверяй утверждения по фактическому коду; файлы только читай — не создавай и не изменяй.
 
 {prereg_block}{errata_block}{self._report_format_block(artifact_rel, phase, single=True)}
-{self._checks_blocks(phase, artifact_rel)}
+{self._checks_blocks(phase, artifact_rel, member.get('name', ''))}
 {self._report_rules(single=True)}
 Объём отчёта — до 80 строк: находки с координатами, без пересказа плана и диффа. Твоё последнее сообщение — полный отчёт целиком (не заметка о том, что проверишь дальше), с машинной строкой VERDICT последней."""
 
@@ -3821,7 +4071,7 @@ VERDICT: REVISE"""
           * вместо широких запретов — положительная рамка (источник истины, «не проверено»)."""
         closing = str(member.get("closing") or "").strip()
         closing_block = f"\n<final_constraints>\n{closing}\n</final_constraints>" if closing else ""
-        checks = self._checks_blocks(phase, artifact_rel)
+        checks = self._checks_blocks(phase, artifact_rel, member.get("name", ""))
         checks_block = f"\n<acceptance_policy>\n{checks.strip()}\n</acceptance_policy>\n" if checks.strip() else ""
         return f"""<role>
 {member['role']}
@@ -3915,7 +4165,7 @@ VERDICT: REVISE"""
         errata_r1 = errata_block_reviewer(plan_rel, errata)
         # Н47: завершённые раунды прерванного ревью (остановка по квоте/транспорту посреди R2/R3/синтеза)
         # переживают `--resume`, если вход тот же; раньше R1 пересчитывался заново (поле: $5,99 впустую)
-        key = self._rounds_key(phase, artifact_rel, task_text, A, B, rounds, rejected, errata, pack)
+        key = self._rounds_key(phase, artifact_rel, task_text, A, B, rounds, rejected, errata, pack, artifacts_rel)
         have = self._rounds_load(key, rounds)
         restored: list[str] = []
 
@@ -4004,27 +4254,76 @@ VERDICT: REVISE"""
     def _rounds_cache_path(self) -> Path:
         return self.transcripts / ROUNDS_CACHE_NAME
 
+    def _assign_sig(self, persona: str) -> dict:
+        """Н47: «кто и на чём» отвечает за участника — модель, effort и драйвер входят в ключ кэша раундов (смена
+        модели между остановкой и `--resume` не должна подхватить раунды прежней). routed — отпечаток назначения из
+        плана; legacy (claude) — алиас, его фактическая модель по профилю и effort. Алиас без привязки в профиле
+        (`profile_model`=None): смену модели внутри CLI заметить нечем — `identity: None` и разовое предупреждение."""
+        plan = self.__dict__.get("routing")
+        if isinstance(plan, dict):
+            asg = (plan.get("assignments") or {}).get(f"reviewer:{persona}")
+            if isinstance(asg, dict):
+                return {"routed": assignment_fingerprint(asg)}
+            return {"routed": "нет назначения", "persona": persona}
+        if self.__dict__.get("expert_mode"):
+            mode = self._agy_mode()
+            sec = expert_cfg(self.cfg, mode)
+            return {"driver": "agy", "mode": mode, "model": sec["reviewer"].get("model"),
+                    "effort": sec["reviewer"].get("effort"), "access": sec["agy"].get("reviewer_access")}
+        alias = role_model(self.cfg, "reviewer", persona)
+        real = profile_model(self.cfg, alias)
+        if real is None:
+            warned = self.__dict__.setdefault("_identity_warned", set())
+            if alias not in warned:
+                warned.add(alias)
+                log(self.task_dir, f"ВНИМАНИЕ: модель алиаса {alias!r} не определена профилем claude (нет привязки "
+                                   f"ANTHROPIC_DEFAULT_{alias.upper()}_MODEL) — смена модели внутри CLI не будет "
+                                   f"замечена кэшем раундов дуэта; задай привязку алиаса в профиле")
+        return {"driver": "claude", "alias": alias, "effort": role_effort(self.cfg, alias), "identity": real}
+
+    def _access_sig(self) -> str:
+        plan = self.__dict__.get("routing")
+        if isinstance(plan, dict):
+            return json.dumps(plan.get("access") or {}, sort_keys=True, ensure_ascii=False)
+        if self.__dict__.get("expert_mode"):
+            return "agy:" + str(expert_cfg(self.cfg, self._agy_mode())["agy"].get("reviewer_access") or "")
+        return "claude:plan"
+
     def _rounds_key(self, phase: str, artifact_rel: str, task_text: str, A: dict, B: dict, rounds: int,
-                    rejected: str, errata: str, pack: str | None) -> str:
+                    rejected: str, errata: str, pack: str | None, artifacts_rel: str = "") -> str:
         """Ключ входа ревью: всё, от чего зависят ответы раундов. Изменился любой элемент — в том числе
-        СОДЕРЖИМОЕ файлов артефакта (исполнитель переделал отчёт/дифф) — кэш не подходит и игнорируется."""
+        СОДЕРЖИМОЕ файлов артефакта (исполнитель переделал отчёт/дифф), назначения участников (модель/effort/драйвер),
+        версия шаблонов, политика доступа и состояние дерева вне каталога артефактов — кэш не подходит и
+        игнорируется. Отпечаток дерева недоступен — в ключ идёт уникальный токен: кэш не переиспользуется."""
         import hashlib
+        import uuid
         h = hashlib.sha256()
 
         def add(x) -> None:
             h.update(str(x).encode("utf-8", "replace"))
             h.update(b"\x00")
 
+        add(f"rounds-key-v{ROUNDS_KEY_VERSION}")
         for x in (phase, artifact_rel, task_text, rounds, rejected, errata, pack or ""):
             add(x)
         for m in (A, B):
             add(json.dumps(m, sort_keys=True, ensure_ascii=False, default=str))
+        for m in (A, B):
+            add(json.dumps(self._assign_sig(str(m.get("name") or "")), sort_keys=True, ensure_ascii=False, default=str))
+        add(f"templates:{PROMPT_TEMPLATE_REV}")
+        add(self._access_sig())
         for tok in artifact_rel.split():
             f = self.repo / tok.strip("`")
             try:
                 add(f.read_bytes() if f.is_file() else "<нет файла>")
             except OSError:
                 add("<не читается>")
+        tree = tree_fingerprint(self.repo, artifacts_rel)
+        if tree is None:
+            log(self.task_dir, "ВНИМАНИЕ: отпечаток рабочего дерева недоступен (ошибка git, слишком крупный или "
+                               "нестандартный файл) — раунды дуэта в этом ревью не переиспользуются")
+            tree = "недоступен:" + uuid.uuid4().hex
+        add(f"tree:{tree}")
         return h.hexdigest()
 
     def _rounds_load(self, key: str, rounds: int) -> dict[str, tuple[str, str]]:
@@ -4143,9 +4442,19 @@ VERDICT: REVISE"""
         строкой VERDICT, поэтому всё остальное (эрраты плана, антиповторы, rework, set-verdict,
         commit_plan) работает без изменений. Контекст-пак в hybrid-режиме даётся как есть, но
         read-манифест не запрашивается: вердикт обязан быть ПОСЛЕДНЕЙ строкой ответа."""
-        expert = bool(self.__dict__.get("expert_mode"))
-        mode_name = self._agy_mode() or "pair"
-        member = load_expert_role(self.cfg, mode_name) if expert else load_member(self.cfg, member_name)
+        asg = self._assignment(member_name)
+        if self.__dict__.get("routing") is not None:
+            # маршрутизация: стиль промпта — свойство НАЗНАЧЕНИЯ участника (style≠persona у проверяющего agy в pair),
+            # а не режима серии; режим в телеметрии — сценарий плана
+            style = str((asg or {}).get("style") or "persona")
+            expert = style != "persona"
+            section = style if expert else ""
+            mode_name = str(self.routing.get("scenario") or "pair")
+        else:
+            expert = bool(self.__dict__.get("expert_mode"))
+            mode_name = self._agy_mode() or "pair"
+            section = mode_name
+        member = load_expert_role(self.cfg, section) if expert else load_member(self.cfg, member_name)
         member["name"] = member_name if expert else member["name"]
         self._check_artifact_exists(artifact_rel, phase)
         log(self.task_dir, f"{mode_name}: единственный проверяющий {member['name']} — {artifact_rel}")
@@ -4159,6 +4468,7 @@ VERDICT: REVISE"""
         prompt = build(
             member=member, artifact_rel=artifact_rel, phase=phase, task_text=task_text,
             rejected=rejected, pack=pack, errata_block=errata_block_reviewer(plan_rel, errata),
+            **({"section": section} if expert else {}),
         )
         before = guard.snapshot_before_review(artifacts_rel)
         tag = f"reviewer_{member['name']}"
@@ -4180,7 +4490,8 @@ VERDICT: REVISE"""
                                f"с напоминанием об инструментах")
             self._save_tr(f"{tag}_empty{empty_retries}", prompt_used, report, 0.0)
             self._reset_tool_stats()
-            suffix = EXPERT_EMPTY_REVIEW_RETRY_SUFFIX if expert else EMPTY_REVIEW_RETRY_SUFFIX
+            suffix = (EXPERT_EMPTY_REVIEW_RETRY_SUFFIX if self._agy_driven(member["name"])
+                      else EMPTY_REVIEW_RETRY_SUFFIX)
             report, cost2, prompt_used = self._chairman_with_retry(
                 prompt + suffix.format(reason=reason), tag=tag, who="проверяющий",
                 persona=member["name"])
@@ -4204,6 +4515,9 @@ VERDICT: REVISE"""
             "cost_usd": round(self.call_cost, 4),
             **self._ev,                             # stub_retries / transport_retries
         }
+        if asg is not None:
+            telemetry["driver"] = asg.get("driver")
+            telemetry["target"] = asg.get("target")
         if stats is not None:
             telemetry["tool_uses"] = int(stats.get("tool_uses", 0))
             telemetry["empty_retries"] = empty_retries
@@ -4810,7 +5124,18 @@ class Pipeline:
             scfg = cfg.get("solo", {})
             cfg["model"] = scfg.get("model", "haiku")
             cfg["git"]["auto_branch"] = False
-        if is_agy_mode(self.mode):
+        # маршрутизация харнессов (routing.py): план прогона — сохранённый в state либо построенный в памяти для НОВОЙ
+        # серии pair|duo; `run_plan_problem` — причина, по которой работать нельзя (status/audit при этом живы)
+        self.routing: dict | None = None
+        self.run_plan_problem = ""
+        self.routing_notes: list[str] = []
+        if st0.get("run_plan") is not None or cfg.get("routing", {}) != {}:
+            self._init_routing(st0)
+        if self.routing is not None and self.run_plan_problem == "":
+            routing_mod, core = routing_modules()
+            self.t = routing_mod.RoutedTransport(core, cfg, self.routing)
+            self.t.routing_log = self.task_dir / "transcripts" / routing_mod.ROUTING_LOG_NAME
+        elif is_agy_mode(self.mode):
             # expert/gemini/pair2: исполнитель и проверяющий — модели Antigravity CLI; claude CLI в серии не вызывается
             sys.path.insert(0, str(SCRIPT_DIR))        # ленивый импорт соседнего модуля (как dashboard/archive)
             from agy_transport import AgyClient
@@ -4856,6 +5181,44 @@ class Pipeline:
         self.main_guard = GitGuard(self.repo, never_revert)   # worktree-администрация — из основного дерева
         self._lock_fd = None
         self._res_fds: list[int] = []      # Н28: замки общих ресурсов (живут, пока жив `run`)
+
+    @staticmethod
+    def _series_is_fresh(st: dict) -> bool:
+        """«Свежая» серия — исполнитель ещё не работал и план не закреплён: нет executor_model, executor_session,
+        непустого executor_sessions и run_plan. Серия, уже работавшая по старым правилам, маршрутизацию не получает
+        (даже если секция routing появилась в конфиге позже)."""
+        return not (st.get("executor_model") or st.get("executor_session") or st.get("executor_sessions")
+                    or st.get("run_plan") is not None)
+
+    def _init_routing(self, st0: dict) -> None:
+        """Определить маршрут серии (routing.py): сохранённый план (структурная проверка) либо план НОВОЙ серии pair|duo
+        в памяти (секция routing включена и валидна). Исключений нет: причина отказа — `run_plan_problem`, чтобы
+        status/audit/supervise по чужим сериям продолжали работать; отказывают `run()`/`review_once()`."""
+        routing, core = routing_modules()
+        saved = st0.get("run_plan")
+        if saved is not None:
+            scenario = saved.get("scenario") if isinstance(saved, dict) else None
+            if self.solo or self.mode != st0.get("mode") or self.mode not in routing.SCENARIOS:
+                self.run_plan_problem = (f"серия закреплена на плане сценария {scenario or st0.get('mode')!r}: режим "
+                                         f"{self.mode} (флаги --mode/--solo) к ней неприменим — запусти без них")
+                return
+            bad = routing.validate_saved_plan(core, saved, st0)
+            if bad:
+                self.run_plan_problem = ("план прогона серии повреждён или не поддерживается: " + "; ".join(bad)
+                                         + ". Серия не продолжается по догадке; верни прежнюю версию инструмента либо "
+                                           "начни новую серию")
+                return
+            self.routing = saved
+            return
+        if self.solo or self.mode not in routing.SCENARIOS or not self._series_is_fresh(st0):
+            return
+        kind, msgs = routing.decide(core, self.cfg, self.mode)
+        if kind == "error":
+            self.run_plan_problem = "ошибки конфигурации routing: " + "; ".join(msgs)
+        elif kind == "note":
+            self.routing_notes += msgs
+        elif kind == "on":
+            self.routing = routing.build_plan(core, self.cfg, self.mode, executor_flag=self.executor_model_flag or "")
 
     def _peek_state(self) -> dict:
         """Состояние без выхода при отсутствии/порче (для разрешения режима/изоляции в __init__)."""
@@ -5091,7 +5454,17 @@ class Pipeline:
         ЭТОМ окружении. Отказ — `sys.exit` без правок state.json: серия остаётся как была (а не получает
         ложный `crash`), причина — в консоли/`orchestrator_bg.log`. Только для настоящего транспорта
         (подмена в тестах/хуках проверку не проходит — вызывать нечего). Режимы expert/gemini/pair2 — свой транспорт: CLI
-        agy найден, обе модели разрешаются через `agy models`, роль проверяющего читается."""
+        agy найден, обе модели разрешаются через `agy models`, роль проверяющего читается.
+        Маршрутизация (routing.py): отказ при проблеме плана/конфигурации routing; routed-серия — окружение по
+        профилям, разрешение моделей (новая серия) либо сверка с сохранённым планом (продолжение)."""
+        if self.run_plan_problem:
+            log(self.task_dir, f"ОТКАЗ: {self.run_plan_problem}")
+            sys.exit(f"ОТКАЗ: {self.run_plan_problem}")
+        for ln in self.routing_notes:
+            log(self.task_dir, ln)
+        if self.routing is not None:
+            self._preflight_routed()
+            return
         if is_agy_mode(self.mode):
             pre = getattr(self.t, "preflight", None)
             if callable(pre):
@@ -5121,6 +5494,175 @@ class Pipeline:
         if problem:
             log(self.task_dir, f"ОКРУЖЕНИЕ: {problem}")
             sys.exit(f"ОТКАЗ: окружение не позволяет вызвать модель: {problem}")
+
+    # ---------- маршрутизация (routing.py) ----------
+
+    def _apply_run_plan(self, plan: dict) -> None:
+        """Принять план в этом процессе (после `--rebuild-routing`): ревьюеры и диспетчер читают его с этого момента."""
+        self.routing = plan
+        if getattr(self.t, "plan", None) is not None:
+            self.t.plan = plan
+
+    def _preflight_routed(self) -> None:
+        """Предполёт routed-серии (до правок state): окружение по профилям; новая серия — разрешение идентичностей моделей
+        (отказ любого назначения — sys.exit); продолжение — сверка сохранённого плана с текущим окружением (дрейф —
+        отказ ДО вызова модели). Если транспорт подменён (тесты/хуки) — проверять нечего, как у legacy."""
+        routing, core = routing_modules()
+        if not isinstance(self.t, routing.RoutedTransport):
+            return
+        plan, pool = self.routing, self.t.pool
+        saved = self._peek_state().get("run_plan")
+        bad = routing.env_problems(core, plan, pool)
+        for prof, notes in sorted(pool.notes.items()):
+            for n in notes:
+                log(self.task_dir, f"ВНИМАНИЕ: профиль {prof}: {n}")
+        if bad:
+            for b in bad:
+                log(self.task_dir, f"ОКРУЖЕНИЕ: {b}")
+            sys.exit("ОТКАЗ: окружение не позволяет вызвать модели плана прогона: " + "; ".join(bad))
+        if saved is not None:
+            items = routing.drift(core, self.cfg, plan, pool)
+            if items:
+                msg = routing.drift_text(items, self.task)
+                log(self.task_dir, f"МАРШРУТ: дрейф плана прогона — {msg}")
+                sys.exit(f"ОТКАЗ: окружение отличается от закреплённого плана прогона: {msg}")
+            rev = (plan.get("templates") or {}).get("prompt_rev")
+            if rev != PROMPT_TEMPLATE_REV:
+                log(self.task_dir, f"ВНИМАНИЕ: шаблоны промптов изменились с начала серии (план: {rev}, код: "
+                                   f"{PROMPT_TEMPLATE_REV}) — ревью stateless, продолжаю; раунды дуэта прежней версии "
+                                   f"не переиспользуются")
+        else:
+            try:
+                routing.resolve_plan(core, self.cfg, plan, pool)
+            except RoutingError as e:
+                log(self.task_dir, f"ОКРУЖЕНИЕ: {e}")
+                sys.exit(f"ОТКАЗ: маршрутизация не может назначить модели: {e}")
+        for ln in routing.summary_lines(plan):
+            log(self.task_dir, f"МАРШРУТ: {ln}")
+        agy_mod = None
+        for key, a in plan["assignments"].items():
+            if a["driver"] != "agy":
+                continue
+            agy_mod = agy_mod or routing._agy_transport(core)
+            res = a["resolved"]
+            if agy_mod.price_for(expert_cfg(pool.cfg_for(a["profile"]), "expert").get("prices"), res["model"],
+                                 res.get("display", "")) is None:
+                log(self.task_dir, f"ВНИМАНИЕ: для {res['model']} ({key}) нет строки цен в expert.prices — расход будет "
+                                   f"оценён в $0, лимит бюджета его не увидит (добавь строку с match, входящим в имя "
+                                   f"модели)")
+        for prof in dict.fromkeys(a["profile"] for a in plan["assignments"].values() if a["driver"] == "agy"):
+            perms = getattr(pool.driver(prof), "permission_summary", None)
+            for ln in (perms(self.cfg.get("repo")) if callable(perms) else []):
+                log(self.task_dir, f"МАРШРУТ: права agy ({prof}) — {ln}")
+
+    def _audit_executor(self, st: dict) -> dict | None:
+        """Откуда `duo audit` читает журналы исполнителя routed-серии: драйвер и каталоги профиля исполнителя из плана
+        прогона. None — серия не routed (прежняя логика по режиму) либо план нельзя прочитать (причина — в stderr)."""
+        if not isinstance(st.get("run_plan"), dict):
+            return None
+        if self.run_plan_problem:
+            print(f"ВНИМАНИЕ: {self.run_plan_problem}; журналы исполнителя ищутся по режиму серии, а не по плану",
+                  file=sys.stderr)
+            return None
+        routing, core = routing_modules()
+        plan = st["run_plan"]
+        asg = (plan.get("assignments") or {}).get("executor") or {}
+        driver = routing.executor_driver(plan)
+        try:
+            pcfg, _ = routing.profile_cfg(core, self.cfg, str(asg.get("profile")))
+        except RoutingError as e:
+            print(f"ВНИМАНИЕ: профиль исполнителя недоступен ({e}); журналы ищутся по режиму серии", file=sys.stderr)
+            return None
+        return {"driver": driver, "claude_config_dir": pcfg.get("claude_config_dir"),
+                "brain_dir": ((pcfg.get("expert") or {}).get("agy") or {}).get("brain_dir")}
+
+    def _pin_routed(self, st: dict) -> None:
+        """Закрепление модели исполнителя routed-серии: ОДНИМ save_state пишется executor_model (алиас claude / slug
+        agy), его источник и сам run_plan (план с разрешёнными идентичностями). Уже закреплённая серия: флаг
+        `--executor-model` обязан совпасть; пин, снятый `enter_rework`, восстанавливается из плана."""
+        routing, _core = routing_modules()
+        plan = self.routing
+        ex = plan["assignments"]["executor"]
+        want = self.executor_model_flag
+        res = ex.get("resolved")
+        if not isinstance(res, dict) or not res.get("model"):
+            sys.exit("ОТКАЗ: план прогона не разрешён (нет идентичности модели исполнителя) — внутренняя ошибка "
+                     "предполёта; серия не изменена")
+        pinned_value = ex["model"] if ex["driver"] == "claude" else res["model"]
+        if st.get("run_plan") is not None:
+            if want and not routing.flag_matches(plan, want):
+                sys.exit(f"модель исполнителя серии '{self.task}' закреплена планом прогона: {pinned_value}; сменить на "
+                         f"{want} нельзя (одна сессия исполнителя на серию) — начни новую серию либо оставь "
+                         f"{pinned_value}")
+            if st.get("executor_model") != pinned_value:
+                st["executor_model"] = pinned_value
+                st["executor_model_source"] = ex.get("source") or "routing"
+                self.save_state(st)
+                log(self.task_dir, f"МОДЕЛЬ: исполнитель восстановлен из плана прогона: {pinned_value}")
+            return
+        st["executor_model"] = pinned_value
+        st["executor_model_source"] = "flag" if want else "routing"
+        st["run_plan"] = json.loads(json.dumps(plan))
+        self.save_state(st)
+        log(self.task_dir, f"МОДЕЛЬ: исполнитель серии закреплён на {pinned_value}; план прогона сохранён "
+                           f"(сценарий {plan['scenario']})")
+
+    def _rebuild_routing(self) -> None:
+        """`run --rebuild-routing`: пересобрать назначения проверяющих и председателя из ТЕКУЩЕГО конфига (после дрейфа
+        или появления новой персоны). Исполнитель переносится как есть (его сессия закреплена). Порядок: диагностические
+        отказы без правки state → структура плана → строгий дрейф исполнителя → кандидат из конфига → окружение и
+        разрешение моделей → ОДИН save_state. Любая неудача до последнего шага оставляет state нетронутым."""
+        routing, core = routing_modules()
+        if self.run_plan_problem:
+            sys.exit(f"ОТКАЗ: --rebuild-routing: {self.run_plan_problem}")
+        st = self.load_state()
+        saved = st.get("run_plan")
+        if saved is None:
+            sys.exit(f"ОТКАЗ: --rebuild-routing: у серии '{self.task}' нет плана прогона — пересобирать нечего "
+                     f"(план создаётся при первом запуске новой серии с включённым routing)")
+        scenario = saved["scenario"]
+        r = self.cfg.get("routing") if "routing" in self.cfg else {}
+        if not isinstance(r, dict) or not r:
+            sys.exit("ОТКАЗ: --rebuild-routing: секция routing удалена из конфигурации; откат на прежние правила "
+                     "несовместим с назначениями серии (продолжай без флага — серия идёт по сохранённому плану)")
+        if r.get("enabled") is False:
+            sys.exit("ОТКАЗ: --rebuild-routing: routing.enabled=false — пересборка по выключенной секции невозможна "
+                     "(продолжай без флага — серия идёт по сохранённому плану)")
+        problems = routing.routing_problems(core, self.cfg)
+        if problems:
+            sys.exit("ОТКАЗ: --rebuild-routing: ошибки секции routing: " + "; ".join(problems))
+        if not isinstance(r.get(scenario), dict):
+            sys.exit(f"ОТКАЗ: --rebuild-routing: в текущем routing нет блока сценария {scenario!r}, на котором "
+                     f"закреплена серия — вернуть блок либо продолжать без флага")
+        if self.executor_model_flag and not routing.flag_matches(saved, self.executor_model_flag):
+            sys.exit(f"ОТКАЗ: --rebuild-routing: --executor-model {self.executor_model_flag} не совпадает с "
+                     f"закреплённым исполнителем серии; исполнитель при пересборке не меняется")
+        if not isinstance(self.t, routing.RoutedTransport):
+            sys.exit("ОТКАЗ: --rebuild-routing: диспетчер маршрутизации не создан")
+        pool = self.t.pool
+        bad = routing.env_problems(core, saved, pool)
+        if bad:
+            sys.exit("ОТКАЗ: --rebuild-routing: окружение не позволяет вызвать модели: " + "; ".join(bad))
+        ex_drift = [i for i in routing.drift(core, self.cfg, saved, pool) if i["role"] == "executor"]
+        if ex_drift:
+            sys.exit("ОТКАЗ: --rebuild-routing: " + routing.drift_text(ex_drift, self.task))
+        try:
+            cand = routing.rebuild_candidate(core, self.cfg, saved, pool)
+        except RoutingError as e:
+            sys.exit(f"ОТКАЗ: --rebuild-routing: кандидат плана не прошёл разрешение: {e}")
+        bad = routing.validate_saved_plan(core, cand, {**st, "mode": scenario})
+        if bad:
+            sys.exit("ОТКАЗ: --rebuild-routing: кандидат плана некорректен: " + "; ".join(bad))
+        old = {k: assignment_fingerprint(a) for k, a in saved["assignments"].items()}
+        new = {k: assignment_fingerprint(a) for k, a in cand["assignments"].items()}
+        cand = json.loads(json.dumps(cand))
+        cand["rebuilt_at"] = datetime.now().isoformat(timespec="seconds")
+        st["run_plan"] = cand
+        self.save_state(st)
+        self._apply_run_plan(cand)
+        changed = sorted(k for k in set(old) | set(new) if old.get(k) != new.get(k))
+        log(self.task_dir, "МАРШРУТ: план прогона пересобран (--rebuild-routing); изменены: "
+                           + (", ".join(f"{k} [{old.get(k, '—')} → {new.get(k, '—')}]" for k in changed) or "ничего"))
 
     def _quota_reason(self, e: QuotaExhaustedError) -> str:
         """Текст остановки по квоте провайдера: что случилось, когда сброс, как продолжить."""
@@ -5326,7 +5868,11 @@ class Pipeline:
         закрепляется в state.executor_model при первом запуске и дальше НЕ зависит ни от конфига, ни от
         флагов (смену конфига/профиля подхватывают только новые серии). Серия, начатая до этой правки
         (есть executor_session, пина нет), остаётся на алиасе, на котором работала: `opus` (duo/pair)
-        либо solo.model."""
+        либо solo.model.
+        Маршрутизация: исполнитель и сам план прогона закрепляются одним save_state (_pin_routed)."""
+        if self.routing is not None:
+            self._pin_routed(st)
+            return
         want = self.executor_model_flag
         pinned = st.get("executor_model")
         if pinned:
@@ -5369,7 +5915,12 @@ class Pipeline:
 
     def log_models(self, st: dict) -> None:
         """Строка «МОДЕЛИ» в журнал при каждом запуске: кто на какой фактической модели, плюс
-        предупреждения о расхождении профиля стенда с model_expect (Н33)."""
+        предупреждения о расхождении профиля стенда с model_expect (Н33). Routed-серия — строки из плана прогона
+        (идентичности моделей проверены предполётом; model_expect к ней не применяется)."""
+        if self.routing is not None:
+            routing, _core = routing_modules()
+            log(self.task_dir, "МОДЕЛИ: " + "; ".join(routing.summary_lines(self.routing)))
+            return
         lines = models_summary(self.cfg, self.mode, st.get("executor_model") or "")
         log(self.task_dir, "МОДЕЛИ: " + "; ".join(lines))
         if is_agy_mode(self.mode):
@@ -5389,6 +5940,7 @@ class Pipeline:
         r = DuoReviewer(self.cfg, self.t, self.task_dir, self.work_path)
         r.expert_mode = is_agy_mode(self.mode)
         r.agy_mode = self.mode if r.expert_mode else ""
+        r.routing = self.routing                  # план прогона: поучастниковые драйвер/стиль/effort (None — legacy)
         return r
 
     def _persona_names(self) -> list[str]:
@@ -5956,7 +6508,8 @@ class Pipeline:
 
     def run(self, phases: str = "auto", force_continue: bool = False, add_budget: float = 0.0,
             add_iterations: int = 0, resume: bool = False, allow_shared_parallel: bool = False,
-            ignore_claims: bool = False, wait_resources: float = 0.0, wait_quota: bool = False) -> None:
+            ignore_claims: bool = False, wait_resources: float = 0.0, wait_quota: bool = False,
+            rebuild_routing: bool = False) -> None:
         """Цикл серии. pipework3: любая необработанная ошибка превращается в чистую остановку
         (halt: state + лог), а не в молчаливую смерть процесса с phase=plan|impl.
 
@@ -5970,6 +6523,8 @@ class Pipeline:
         self.acquire_lock()
         self._live_state: dict | None = None
         try:
+            if rebuild_routing:
+                self._rebuild_routing()       # до предполёта: любой отказ — sys.exit без правок state
             self._preflight_env()
             if wait_quota and resume:
                 self._wait_quota_reset()        # до захвата ресурсов: многочасовое ожидание их не держит
@@ -6423,6 +6978,14 @@ class Pipeline:
         self._preflight_env()
         st = self.load_state()
         self.check_budget(st)
+        if self.routing is not None:
+            # маршрутизация: персона вне плана прогона получила бы подстановку модели — отказ с перечнем до вызовов.
+            # Свежая серия: план строится в памяти и разрешается предполётом, НИЧЕГО не пинуется (mode/executor_model/
+            # run_plan не пишутся — следующий `run` закрепит план из тогдашнего конфига)
+            absent = [m for m in (members or self._members("plan")) if f"reviewer:{m}" not in self.routing["assignments"]]
+            if absent:
+                sys.exit(f"ОТКАЗ: у персон {', '.join(absent)} нет назначений в плане прогона (есть: "
+                         f"{', '.join(k.split(':', 1)[1] for k in self.routing['assignments'] if k.startswith('reviewer:'))})")
         reviewer = self._new_reviewer()
         n = self.next_rev_number(st, phase)
         rev_file = self.task_dir / f"rev{n:03d}_{phase}.md"
@@ -7663,6 +8226,26 @@ def format_wait_age(minutes: int) -> str:
     return f"{minutes} мин" if minutes < 120 else f"{minutes // 60} ч {minutes % 60:02d} мин"
 
 
+def _status_models(p: Pipeline, cfg: dict, st: dict) -> list[str]:
+    """Строки «кто на какой модели»: routed-серия — по плану прогона (поучастниково), иначе прежняя сводка."""
+    if p.routing is not None and not p.run_plan_problem:
+        routing, _core = routing_modules()
+        return routing.summary_lines(p.routing, st)
+    return models_summary(cfg, st.get("mode") or "duo", st.get("executor_model") or "")
+
+
+def _status_routing(p: Pipeline, st: dict) -> dict | None:
+    """Поле `routing` машинного статуса: None — серия не routed; иначе сценарий, закреплён ли план, проблема плана и
+    назначения (без служебных снимков идентичности)."""
+    if p.routing is None and not p.run_plan_problem:
+        return None
+    plan = p.routing if isinstance(p.routing, dict) else {}
+    return {"scenario": plan.get("scenario"), "pinned": bool(st.get("run_plan")),
+            "problem": p.run_plan_problem or None,
+            "assignments": {k: {f: a.get(f) for f in ("target", "profile", "driver", "model", "effort", "style")}
+                            for k, a in (plan.get("assignments") or {}).items() if isinstance(a, dict)}}
+
+
 def cmd_status(cfg: dict, args) -> None:
     if getattr(args, "all", False):
         # precedence: --all выигрывает, --task игнорируется
@@ -7717,7 +8300,8 @@ def cmd_status(cfg: dict, args) -> None:
                                  "empty_retries": empty, "reviews": rt["reviews"], **extra_ev,
                                  "aborted_reviews": rt["aborted_reviews"], "quota_halts": rt["quota_halts"]},
             "guard": {"executor_deny": deny, "resources": res_state},
-            "models": models_summary(cfg, st.get("mode") or "duo", st.get("executor_model") or ""),
+            "models": _status_models(p, cfg, st),
+            "routing": _status_routing(p, st),
             "waiting": waiting_info(st),
             "state": st,
         }, ensure_ascii=False, indent=2, default=str))
@@ -7735,8 +8319,11 @@ def cmd_status(cfg: dict, args) -> None:
     wt_note = (f", дерево {p.work_path}, ветка {cfg['git']['branch_prefix']}{args.task}" if wt else "")
     print(f"режим: {st.get('mode') or '— (не записан; будет duo)'}, изоляция: {p.isolation}{wt_note}")
     pin_note = "" if st.get("executor_model") else " (модель исполнителя ещё не закреплена: по конфигу)"
-    print("модели: " + "; ".join(models_summary(cfg, st.get("mode") or "duo", st.get("executor_model") or ""))
-          + pin_note)
+    if p.run_plan_problem:
+        print(f"ВНИМАНИЕ: {p.run_plan_problem}")
+    if p.routing is not None and not p.run_plan_problem:
+        pin_note = "" if st.get("run_plan") else " (план прогона ещё не закреплён: будет собран из конфига при старте)"
+    print("модели: " + "; ".join(_status_models(p, cfg, st)) + pin_note)
     if deny:
         print(f"технические запреты исполнителя (executor_deny): {len(deny)} — {', '.join(deny)[:200]}")
     else:
@@ -9240,6 +9827,10 @@ def main() -> None:
     p.add_argument("--wait-quota", dest="wait_quota", action="store_true",
                    help="Н46: с --resume после остановки по квоте провайдера (halt.cause=quota) — дождаться времени "
                         "сброса (+ quota.resume_margin_sec) и продолжить; заменяет самодельные циклы «проба → resume»")
+    p.add_argument("--rebuild-routing", dest="rebuild_routing", action="store_true",
+                   help="маршрутизация: пересобрать назначения проверяющих и председателя серии из ТЕКУЩЕГО конфига "
+                        "(после дрейфа окружения или появления новой персоны); исполнитель не меняется. Только с "
+                        "--resume/--continue серии, у которой есть план прогона (state.run_plan)")
     p.add_argument("--add-budget", type=float, default=0.0, metavar="USD",
                    help="pipework3: добавить USD к бюджету ЭТОЙ серии (state.budget_extra_usd), без правки config.json")
     p.add_argument("--add-iterations", type=int, default=0, metavar="N",
@@ -9436,7 +10027,7 @@ def main() -> None:
             force_continue=args.force_continue, add_budget=args.add_budget, add_iterations=args.add_iterations,
             resume=args.resume, allow_shared_parallel=args.allow_shared_parallel,
             ignore_claims=args.ignore_claims, wait_resources=args.wait_resources,
-            wait_quota=args.wait_quota)
+            wait_quota=args.wait_quota, rebuild_routing=args.rebuild_routing)
     elif args.cmd == "review":
         members = args.members.split(",") if args.members else None
         Pipeline(cfg, args.task).review_once(args.artifact, args.phase, members)
@@ -9483,7 +10074,7 @@ def main() -> None:
         aud_zones = (cfg.get("audit") or {}).get("write_zones") if isinstance(cfg.get("audit"), dict) else None
         want_plan = isinstance(aud_zones, list) and any(str(z).strip() == "@plan" for z in aud_zones)
         plan_zone = pl._zone_from_plan(ast)[0] if want_plan else None      # токен `@plan` (Н31)
-        sys.exit(cmd_audit(cfg, args, pl.task_dir, pl.work_path, ast, plan_zone))
+        sys.exit(cmd_audit(cfg, args, pl.task_dir, pl.work_path, ast, plan_zone, pl._audit_executor(ast)))
 
 
 if __name__ == "__main__":

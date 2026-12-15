@@ -79,6 +79,8 @@
     "budget_usd": null,
     "_comment": "режим pair2 (run --mode pair2): исполнитель GLM 5.3 (подписка z.ai), ОДИН проверяющий Gemini 4 Neon — оба через транспорт agy, как expert/gemini; настройки CLI (command, права, таймауты, brain_dir) — из expert.agy, pair2.agy перекрывает точечно. GLM есть в `agy models` только если обёртка CLI на машине добавляет эти модели (docs/PROJECT-SETUP.md, «GLM под agy»): slug glm-5.3-flash | glm-5.3 | glm-5.4, уровней рассуждений у них нет — executor.effort пуст и --effort не передаётся. Проверяющий — другая модельная семья, чем исполнитель (общих слепых пятен меньше), но исполнитель слабее: роль personas/pair2.md (Торвальдс-2 под Gemini 4 Neon) проверяет честность отчёта, заглушки, выдуманные API и частичные фиксы по коду. Neon: effort high — штатный, xhigh — для трудных серий. prices — только переопределения режима (общий справочник цен, включая GLM и Gemini, — expert.prices; ориентир, не расход подписки). Остальное — как у expert: budget_usd (null — без лимита), reviewer.persona_file. docs/CHEATSHEET-CONTROL.md, «Режим pair2»"
   },
+  "routing": {},
+  "profiles": {},
   "parallel": {
     "shared_ok": [],
     "sync_base_at_impl": true,

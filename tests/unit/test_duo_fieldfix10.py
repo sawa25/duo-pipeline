@@ -714,14 +714,15 @@ def test_duo_cache_is_ignored_when_task_or_members_changed(tmp_path: Path, monke
     key_a = duo.load_json(td / "transcripts" / duo.ROUNDS_CACHE_NAME)["key"]
     rv = duo.DuoReviewer(cfg, t, td, repo)
     A, B = duo.load_member(cfg, "alpha"), duo.load_member(cfg, "beta")
-    same = rv._rounds_key("plan", "pipeline/demo/plan_v1.md", "текст задачи", A, B, 3, "", "", None)
+    same = rv._rounds_key("plan", "pipeline/demo/plan_v1.md", "текст задачи", A, B, 3, "", "", None, "pipeline/demo")
     assert same == key_a
     for kw in ({"task_text": "ДРУГАЯ задача"}, {"rounds": 2}, {"rejected": "х"}, {"pack": "пак"}, {"errata": "э"}):
         args = {"phase": "plan", "artifact_rel": "pipeline/demo/plan_v1.md", "task_text": "текст задачи",
                 "rounds": 3, "rejected": "", "errata": "", "pack": None, **kw}
         assert rv._rounds_key(args["phase"], args["artifact_rel"], args["task_text"], A, B, args["rounds"],
-                              args["rejected"], args["errata"], args["pack"]) != key_a, kw
-    assert rv._rounds_key("plan", "pipeline/demo/plan_v1.md", "текст задачи", B, A, 3, "", "", None) != key_a
+                              args["rejected"], args["errata"], args["pack"], "pipeline/demo") != key_a, kw
+    assert rv._rounds_key("plan", "pipeline/demo/plan_v1.md", "текст задачи", B, A, 3, "", "", None,
+                          "pipeline/demo") != key_a
 
 
 def test_duo_stub_round_is_not_cached(tmp_path: Path):

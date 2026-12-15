@@ -339,11 +339,20 @@ class AgyClient:
     """Транспорт режимов на agy (expert | gemini | pair2): см. docstring модуля. Потокобезопасен так же, как ClaudeGlm
     (статистика вызова — в threading.local, общие множества и кэши — под замками)."""
 
-    def __init__(self, core, cfg: dict, mode: str = "expert"):
+    def __init__(self, core, cfg: dict, mode: str = "expert", *, routed: bool = False):
         self.core = core
         self.cfg = cfg
         self.mode = mode if mode in core.AGY_MODES else "expert"   # expert | gemini | pair2: имя секции конфига (модели, цены)
         self.exp = core.expert_cfg(cfg, self.mode)
+        if routed:
+            # маршрутизация (routing.py): модель и effort каждого вызова приходят ЯВНО из плана прогона; дефолты секции
+            # режима (executor/reviewer.model/effort) не должны подставляться молча (утечка чужой модели/уровня), а
+            # пустое имя — отказ (pick_model → EnvironmentProblem). Права, команда, цены, квоты — как у expert
+            self.exp = json.loads(json.dumps(self.exp))
+            for side in ("executor", "reviewer"):
+                if isinstance(self.exp.get(side), dict):
+                    self.exp[side]["model"] = ""
+                    self.exp[side]["effort"] = ""
         self.usage_log: Path | None = None
         self._tls = threading.local()
         self._usage_warned = False
@@ -662,13 +671,22 @@ class AgyClient:
         env_extra: dict | None = None,      # для совместимости с ClaudeGlm: agy переменных окружения не принимает
     ) -> tuple[str, str | None, float]:
         side = "executor" if (role == "executor" or (not role and mode == "full")) else "reviewer"
+        # итог предыдущего вызова потока не просачивается в этот; attempt_* — ФАКТИЧЕСКИЕ slug и уровень попытки
+        # (диспетчер маршрутизации пишет их в журнал вызовов; аддитивно, ход серии не затрагивает)
+        self._tls.meta = {}
         slug, eff, level = self._target(side, model, effort)
         use_stdin = len(prompt.encode("utf-8")) > LARGE_PROMPT_BYTES
         idle = max(float(timeout or 0), float(self.exp["agy"].get("idle_min_sec") or 0))
         retried = False
         while True:
             cmd = self._build_cmd(slug, eff, side, resume_session, prompt, use_stdin, cwd)
-            run = self._stream(cmd, prompt=prompt if use_stdin else None, cwd=cwd, idle=idle, slug=slug)
+            self._tls.meta = {"attempt_model": slug, "attempt_effort": level}
+            try:
+                run = self._stream(cmd, prompt=prompt if use_stdin else None, cwd=cwd, idle=idle, slug=slug)
+            finally:
+                m = getattr(self._tls, "meta", None)
+                if isinstance(m, dict):
+                    m["attempt_model"], m["attempt_effort"] = slug, level
             res = run["result"] or {}
             err = _str(res.get("error"))
             if (eff and not retried and str(res.get("status") or "") == "ERROR"

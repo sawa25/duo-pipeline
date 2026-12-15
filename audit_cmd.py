@@ -273,9 +273,11 @@ def archive_sessions(task_dir: Path, files: list[tuple[str, Path]]) -> list[Path
 
 
 def cmd_audit(cfg: dict, args, task_dir: Path, work_root: Path, state: dict,
-              plan_zone: list[str] | None = None) -> int:
+              plan_zone: list[str] | None = None, executor_env: dict | None = None) -> int:
     """Диспетчер: `duo audit --task X [--json] [--archive]`. Пути/state резолвит вызывающий (Pipeline);
-    `plan_zone` — зона из `## files_touch` принятого плана для токена `@plan` (None — нет)."""
+    `plan_zone` — зона из `## files_touch` принятого плана для токена `@plan` (None — нет).
+    `executor_env` — исполнитель routed-серии по плану прогона: {"driver": "claude"|"agy", "claude_config_dir"?,
+    "brain_dir"?}; без него откуда читать журналы решает режим серии (expert/gemini/pair2 — agy, иначе claude)."""
     task = args.task
     as_json = bool(getattr(args, "json", False))
 
@@ -294,18 +296,26 @@ def cmd_audit(cfg: dict, args, task_dir: Path, work_root: Path, state: dict,
     counts["write_zones"] += len(rules["plan_zone"])
     checked = any(counts.values()) or rules["zone_active"]
     ids = session_ids(state)
-    agy = state.get("mode") in ("expert", "gemini", "pair2")
-    if agy:
-        # каталог бесед — свойство CLI: `expert.agy.brain_dir`, а у режимов gemini/pair2 его может перекрыть `<режим>.agy`
+    if executor_env:
+        # маршрутизация: журналы читаются у харнесса ИСПОЛНИТЕЛЯ из плана прогона, а не по режиму серии (pair/duo)
+        agy = executor_env.get("driver") == "agy"
+        own = executor_env.get("brain_dir") if agy else None
+        cdir = executor_env.get("claude_config_dir")
+    else:
+        agy = state.get("mode") in ("expert", "gemini", "pair2")
         mode = state.get("mode")
-        own = ((cfg.get(mode) or {}).get("agy") or {}).get("brain_dir") if mode in ("gemini", "pair2") else None
-        brain = Path(os.path.expanduser(str(own or ((cfg.get("expert") or {}).get("agy") or {}).get("brain_dir")
-                                            or AGY_BRAIN_DEFAULT)))
+        # каталог бесед — свойство CLI: `expert.agy.brain_dir`, а у режимов gemini/pair2 его может перекрыть `<режим>.agy`
+        own_mode = ((cfg.get(mode) or {}).get("agy") or {}).get("brain_dir") if mode in ("gemini", "pair2") else None
+        own = own_mode or ((cfg.get("expert") or {}).get("agy") or {}).get("brain_dir")
+        cdir = None
+    if agy:
+        brain = Path(os.path.expanduser(str(own or AGY_BRAIN_DEFAULT)))
         files, missing = find_agy_session_files(brain, ids)
         where = f"{brain}/<id>/.system_generated/logs/"
     else:
-        files, missing = find_session_files(Path(cfg["claude_config_dir"]), ids)
-        where = f"{cfg['claude_config_dir']}/projects/"
+        cdir = str(cdir or cfg["claude_config_dir"])
+        files, missing = find_session_files(Path(cdir), ids)
+        where = f"{cdir}/projects/"
     if not files:
         why = ("в state.json нет id сессии исполнителя (серия ещё не вызывала исполнителя)" if not ids else
                f"журналы сессий не найдены в {where} (id: {', '.join(ids)}); "
