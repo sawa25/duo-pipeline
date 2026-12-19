@@ -13,6 +13,8 @@ config.json не вызывается), поэтому `plan_triage_enabled`/`im
 отчёте исполнителя) эти записи НЕ меняют — их неизменность и есть доказательство, что legacy-пути не тронуты. Промпты С
 политиками (то, что получают серии по умолчанию: дефолт `triage`/`strict`) снимает отдельный набор GOLDEN_POLICY, legacy-промпты
 исполнителя — GOLDEN_EXECUTOR_LEGACY (ниже); набор имён = прежние ∪ новые, пересечений нет.
+Исключение — чек-лист commit_plan фазы impl: он печатается при ЛЮБЫХ `review.*` (политики ни при чём), поэтому его правка (Н65,
+19.12.2026) меняет impl-записи и в GOLDEN, и в GOLDEN_POLICY; пересъём помечен у каждой записи `# Н65: было → стало`.
 """
 
 from __future__ import annotations
@@ -106,6 +108,10 @@ def collect(tmp_path: Path, review: dict | None = None) -> dict[str, list[str]]:
     return out
 
 
+# Пересъём 19.12.2026 (Н65, PROMPT_TEMPLATE_REV 2 → 3): чек-лист commit_plan ревью фазы impl получил исключение для служебных артефактов
+# серии (`DuoReviewer._checks_blocks`; печатается при ЛЮБЫХ `review.*`, поэтому затронут и этот legacy-набор). Изменились РОВНО impl-записи
+# с этим чек-листом, у каждой — один хэш (метка `# Н65: было → стало`, префиксы sha256): duo_impl (председатель; R1–R3 участников прежние),
+# pair_impl, expert_impl, gemini_impl, pair2_impl. НЕ изменились: все plan-фазовые записи, *_stub_retry и *_empty_guard (они plan-фазы).
 GOLDEN: dict[str, list[str]] = {
     "duo_plan": [
         "09ff5dc9279ce4c0606862421261530d0fe239cbbbf96b74b20d6dee117c346e",
@@ -116,20 +122,22 @@ GOLDEN: dict[str, list[str]] = {
         "d0088c31c57d4396ce51506ec5b20bd8c3fe6fd415832fbcc38953196dbcb522",
         "fdc612075739476370c88a68be4ec82b2b02647a33742eb54d950152c462a6d3",
     ],
+    # Н65: 3777bceb → 960f5a2d
     "duo_impl": [
-        "3777bceb1e8605c42180e232e6674c2a08c3e6e31f9c8c6c807852dfbd94b046",
         "3b4d3ea136da25b2abb598e9a2c260ca5b5cce83a2b8e42d08ac3cac33ff6485",
         "62d74361d88991ec3a4e7bb3a16c887bee414c001ed2aca053ca0be7eabb2f62",
         "89241f63de720268bc9c31a2d3682b834fbe99be9a91540fd3553777ed55f7f6",
         "898cfdfc219ef4c75ad96cecc5e8cd6349d6522749b89567d6aff19dd8ba1fb7",
+        "960f5a2dbf219528af635eca92fc10b50d917b27a01f8d3660083cb38cb4398d",
         "d0088c31c57d4396ce51506ec5b20bd8c3fe6fd415832fbcc38953196dbcb522",
         "d0088c31c57d4396ce51506ec5b20bd8c3fe6fd415832fbcc38953196dbcb522",
     ],
     "pair_plan": [
         "d9da7d3db1f57f07b9fb67c8ca4f12eb9f31fd176d064b74015e70c0d76239b4",
     ],
+    # Н65: d8aa1ce1 → f848041c
     "pair_impl": [
-        "d8aa1ce16642a4150a01649bf6aac8f95ba6268c63961d4137b5b0bb94704569",
+        "f848041c5a8871a4d8348a578489a6fc6c9e580e906ba4c3205f2b5d9ce456cf",
     ],
     "pair_stub_retry": [
         "6e09eaa3ce53835068e67d9233bfa3ba3fc49fc65b115287027b7117fc419e95",
@@ -142,8 +150,9 @@ GOLDEN: dict[str, list[str]] = {
     "expert_plan": [
         "54d57dd3c5eb6d79f21b44ce5e8ffee70922bd49261b7897b99755b71d5ecc43",
     ],
+    # Н65: bea9e3de → ff63386e
     "expert_impl": [
-        "bea9e3dea5b7dac9a79c90c7d9b96cb610b09a50487e9b25d145f24514389e88",
+        "ff63386e84a7aaa62ee4447c2cb0d6f83fad698f6924cd3c5b44323db9060eea",
     ],
     "expert_stub_retry": [
         "3a57b20f678b7f754fcbdbd0eebe5423e636b8a974b5be775efb1fdb35d760f0",
@@ -156,8 +165,9 @@ GOLDEN: dict[str, list[str]] = {
     "gemini_plan": [
         "ae9fd6e6abc5726a2eb9fc6ac8c7c5aed296b62d8214febc9b5d21ce93bb9e2a",
     ],
+    # Н65: cfd80d88 → f4aa2141
     "gemini_impl": [
-        "cfd80d888ceec0121cccc6c3b75ef042e890f36fbe6c49e3dc1dea5f37d72a0b",
+        "f4aa2141abbb4e60a8fd0d9bd4ef30190d853be04da96705932ae96513f9bd5e",
     ],
     "gemini_stub_retry": [
         "ae9fd6e6abc5726a2eb9fc6ac8c7c5aed296b62d8214febc9b5d21ce93bb9e2a",
@@ -170,8 +180,9 @@ GOLDEN: dict[str, list[str]] = {
     "pair2_plan": [
         "eef219ad7dd056a980ba505c4f155bf14e5c9b5b1aa2081badcfcfc0159aa621",
     ],
+    # Н65: 1196af1c → 2e19b2a7
     "pair2_impl": [
-        "1196af1c41e9187653aea69099116d4e77ca19e73a3afeb6c189d310b07c3ba3",
+        "2e19b2a70dc8f0f3363a190e20f2523d4fb8a5add322acd1f12eefef072d2482",
     ],
     "pair2_stub_retry": [
         "74a66be7672468a504eba7e082917882b61abf2d522084bc603bbbf82c84cc02",
@@ -246,11 +257,14 @@ def collect_executor_legacy(tmp_path: Path, over: dict) -> dict[str, list[str]]:
 
 
 # Версия шаблонов, при которой снят GOLDEN_POLICY: правишь хэши политик — бампай PROMPT_TEMPLATE_REV и это число вместе.
-GOLDEN_TEMPLATE_REV = 2
+GOLDEN_TEMPLATE_REV = 3
 
 # Снято ПОСЛЕ правок «покрытие изменённого поведения тестами» (п.7 impl + блок отчёта исполнителя) и «не расширяй ТЗ»
 # (п.9 plan; заглушка → п.10; нейтральный блок пересобран по новому якорю). Прежних значений у этих записей нет: политик в GOLDEN нет.
-# Что изменилось против состояния ДО правок (префиксы sha256, те же сценарии на старом коде): duo_plan_triage — ровно один хэш
+# Н65 (19.12.2026, PROMPT_TEMPLATE_REV 3): impl-записи пересняты из-за исключения «служебные артефакты серии» в чек-листе commit_plan
+# (метки `# Н65: было → стало`: duo_impl_strict — председатель, pair/expert_impl_strict, checks_impl_strict); plan-записи
+# (duo_plan_triage, pair/expert_plan_triage, checks_plan_*) и executor_* НЕ изменились.
+# Что изменилось против состояния ДО правок политик (префиксы sha256, те же сценарии на старом коде): duo_plan_triage — ровно один хэш
 # (председатель: 5f4b740b → 199372e9; R1–R3 участников без изменений); duo_impl_strict — ровно один (председатель: 3e3ca012 → a45eb37b);
 # pair_*/expert_*/checks_*/executor_implement|revise_impl_strict — единственный хэш каждого сменился (п.7 impl, п.9/10 plan, блок
 # покрытия исполнителя); executor_revise_plan_triage (5f222978) — НЕ изменился: правила правки плана этой правкой не затронуты.
@@ -264,22 +278,32 @@ GOLDEN_POLICY: dict[str, list[str]] = {
         "d0088c31c57d4396ce51506ec5b20bd8c3fe6fd415832fbcc38953196dbcb522",
         "d0088c31c57d4396ce51506ec5b20bd8c3fe6fd415832fbcc38953196dbcb522",
     ],
+    # Н65: a45eb37b → aaa56f51
     "duo_impl_strict": [
         "3b4d3ea136da25b2abb598e9a2c260ca5b5cce83a2b8e42d08ac3cac33ff6485",
         "62d74361d88991ec3a4e7bb3a16c887bee414c001ed2aca053ca0be7eabb2f62",
         "89241f63de720268bc9c31a2d3682b834fbe99be9a91540fd3553777ed55f7f6",
         "898cfdfc219ef4c75ad96cecc5e8cd6349d6522749b89567d6aff19dd8ba1fb7",
-        "a45eb37bcaf848afbcd53551d9b20d10e1554509e2763a44cda468f9634f748d",
+        "aaa56f514b25dbd183a329c543e1e50b9bb694ca871c63e871e4a86d85fb8393",
         "d0088c31c57d4396ce51506ec5b20bd8c3fe6fd415832fbcc38953196dbcb522",
         "d0088c31c57d4396ce51506ec5b20bd8c3fe6fd415832fbcc38953196dbcb522",
     ],
     "pair_plan_triage": ["8da0d463c0b02c1b07aa50375b64d06957d8635e8c7a6ef0849057ed0286aa56"],
-    "pair_impl_strict": ["2993d8d0bfcaa031a1614293130a9ffa85e27355e2b21e55464409d8b0a3e672"],
+    # Н65: 2993d8d0 → 19b5e53f
+    "pair_impl_strict": [
+        "19b5e53fb81487861caf89d7bee6abc02bd05ab56f8bcbc99a56ea77c99133c3",
+    ],
     "expert_plan_triage": ["c44710eb87debef69f6e750daaad9131176dc961e949864eeb32367a99dd3dc4"],
-    "expert_impl_strict": ["426efbc376e41c0e73e0f3c2085c4a34b272bed186336e50dd76dfa911d7e8bb"],
+    # Н65: 426efbc3 → 53f22556
+    "expert_impl_strict": [
+        "53f225568591377c037b8a531e388988d8de31d3b2d7c9246010048fe6bec985",
+    ],
     "checks_plan_triage_claude": ["0c2ea10d10d1cd0922eeca2a5fa62f020114ee361e7f14e8d5bb47a18dbe447c"],
     "checks_plan_triage_neutral": ["379d32b78e88317e9c40ff50eb2a6b8ba502998e731ed38e9e333dd7630808bd"],
-    "checks_impl_strict": ["d5a3d4fbb6de14e07a85debd0c446a2417f46d1a26f7335afcc3f4ce210fce9f"],
+    # Н65: d5a3d4fb → 9785c58b
+    "checks_impl_strict": [
+        "9785c58b7ceb462e5183f02e33ca96a450e2bda18392a3253f697e702b0097d4",
+    ],
     "executor_implement_strict": ["6bb3951a2eeab77cbec568aec21fa6ebe3d0697c11d9f8b391efd1614e93f91d"],
     "executor_revise_impl_strict": ["8b1454c13f64badfd506009203471eddde123d4ebb64b0d0dca026d67b9d0c4e"],
     "executor_revise_plan_triage": ["5f222978c216a3bbfbf82522414b5f7b59a455f3a4f9999e10dfa9a495d0e640"],

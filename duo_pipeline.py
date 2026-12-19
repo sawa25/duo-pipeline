@@ -2144,7 +2144,8 @@ ROUNDS_KEY_VERSION = 2
 # оплаченные по старому тексту, подхватятся после `--resume`.
 # 2 — политики приёмки: п.7 impl (покрытие изменённого поведения тестами), п.9 plan («не расширяй ТЗ»; заглушка стала п.10),
 #     блок покрытия в отчёте исполнителя (IMPL_POLICY_EXECUTOR_REPORT)
-PROMPT_TEMPLATE_REV = 2
+# 3 — чек-лист commit_plan ревью (impl): исключение для служебных артефактов серии (Н65) — меняет ВСЕ impl-промпты ревью
+PROMPT_TEMPLATE_REV = 3
 # отпечаток состояния дерева (вход ключа кэша раундов): потолок размера файла и всего диффа, блок потокового хэша
 TREE_FP_MAX_FILE = 256 * 1024 * 1024
 TREE_FP_MAX_DIFF = 256 * 1024 * 1024
@@ -3901,8 +3902,14 @@ STANCE: {sb}
         (п.10) triage без словаря claude (ExitPlanMode)."""
         commit_plan_check = ""
         if phase == "impl":
-            commit_plan_check = """
+            # Н65: исключение для служебных артефактов серии — как у исполнителя («группы покрывают ВСЕ … файлы
+            # ЗАДАЧИ») и у `commit-by-plan` (артефакты в coverage не входят, коммитятся отдельно). Без него ревьюер
+            # требовал группу для `diff_impl_vN.patch`/`untracked_impl_vN.txt` — файлов, которых на момент написания
+            # отчёта нет: итерация (~$1.7) ушла на их перечисление (полевой прогон 19.12.2026). Каталог — из конфига.
+            arts = str(self.cfg.get("artifacts_dir") or "pipeline").removeprefix("./").rstrip("/")
+            commit_plan_check = f"""
 Чек-лист фазы impl (обязателен): в конце impl_report должна быть секция `## commit_plan` — таблица коммит-групп. Проверь по диффу и untracked-списку: (1) секция существует; (2) полнота — каждый изменённый/созданный/удалённый файл покрыт группой; (3) непересекаемость — каждый файл покрыт ровно ОДНОЙ группой (пересечение групп по файлам запрещено). Отсутствие секции, дыры в покрытии или пересечения — замечание (существенное).
+Исключение для пп. (2)–(3): служебные артефакты серии в `{arts}/<task>/` (диффы, untracked-списки, журналы, транскрипты, планы, отчёты и ревью — в том числе версионные файлы, которых на момент написания отчёта ещё не существовало) группами покрываться не обязаны: их коммитит отдельно сам инструмент (`commit-by-plan`). Полноту и непересекаемость групп проверяй только для файлов задачи; отсутствие этих артефактов в группах замечанием не считай.
 """
         # plan-policy: только phase=plan и только при review.plan_policy="triage";
         # ВНЕ замороженного формата отчёта (как commit_plan_check), до абзаца «Правила».
@@ -8630,6 +8637,8 @@ def supervise_tick(cfg: dict, *, auto_resume: bool | None = None, now: float | N
     dead / halted с разрешённым kind → алерт (один раз на событие) и, при auto_resume,
     `run --task T --resume` detached; потолок max_resumes за resume_window_sec на задачу.
     Остановки limit/budget/artifact_missing/errata — только алерт: решение за человеком.
+    Н64: needs_human без `halt` (эскалация, лимит solo) — `notice` «ЭСКАЛАЦИЯ — решение за человеком» (один на
+    событие, в т.ч. на baseline-тике); без авто-возобновления и без расхода `max_resumes`.
 
     Н50: перед возобновлением — предполёт окружения САМОГО надзора (его PATH наследует spawn-ребёнок):
     `claude` не найден → действие `env-broken` (без spawn и без траты max_resumes), причина — в алерте.
@@ -8684,6 +8693,29 @@ def supervise_tick(cfg: dict, *, auto_resume: bool | None = None, now: float | N
                         act["notify"] = _notify_all(cfg, notify, notify_cmd, f"duo {project}/{task}: {label}",
                                                     f"потрачено ${info.get('spent_usd', 0):.2f}")
                     actions.append(act)
+            continue
+        if info["kind"] == "idle" and info["phase"] == "needs_human":
+            # Н64: needs_human БЕЗ `halt` (эскалация `_escalation_question`, лимит вызовов solo) — серия стоит и ждёт
+            # человека, но у `classify_task` это `idle`, а прежний код молча пропускал все `idle`, кроме impl_pending
+            # (полевой прогон 19.12.2026: 6+ минут тиков «все серии в порядке», оператор узнал от своего `duo wait`).
+            # В отличие от «ГОТОВО», НЕ гасим на baseline-тике и без потолка возраста: действие требуется сейчас, когда
+            # бы надзор ни увидел серию. Ключ события — тот же `phase_event_key` в том же слоте `noticed` (повторные тики
+            # молчат; после вмешательства человека следующее событие — уже другая фаза/траты/версии). `halt` НЕ пишем,
+            # серию НЕ возобновляем и `max_resumes` НЕ тратим: смена семантики `--resume` не входит в эту правку.
+            rec.pop("alerted", None)
+            ev = phase_event_key(info)
+            if rec.get("noticed") != ev:
+                rec["noticed"] = ev
+                label = "ЭСКАЛАЦИЯ — решение за человеком"
+                reason = str(info.get("stop_reason") or "") or "причина в state не записана"
+                act = {"task": task, "project": project, "kind": info["phase"], "action": "notice",
+                       "reason": f"{label}: {reason}"}
+                if dry_run:
+                    act["notify"] = "dry-run: не отправляется"
+                else:
+                    act["notify"] = _notify_all(cfg, notify, notify_cmd, f"duo {project}/{task}: {label}",
+                                                f"{reason[:200]}; потрачено ${float(info.get('spent_usd') or 0):.2f}")
+                actions.append(act)
             continue
         if info["kind"] not in ("dead", "halted"):
             rec.pop("alerted", None)
@@ -9279,6 +9311,43 @@ def gates_dirty_changes(tree: Path, artifacts_dir: str) -> tuple[list[str], list
     return up, dele
 
 
+def gates_series_zone(task_dir: Path, st: dict) -> list[str] | None:
+    """Н63: зона записи ПРИНЯТОГО плана серии (`## files_touch`) — чтобы ВНИМАНИЕ гейта разбило «незакоммиченное» на
+    свою и чужую грязь (полевой прогон 19.12.2026: «6» целиком чужой WIP, оператор сверял список с зоной руками).
+
+    None — разбивать нечем, остаётся прежний вывод: план не принят (фаза plan / needs_human из плана: в
+    `plan_vN.md` может лежать непринятая версия), `plan_version` не целое ≥ 1 (нет — solo; строка, дробь, bool,
+    бесконечность из битого state: `int()` молча округлил бы 1.5 до 1 и взял бы чужой план, а `inf` его уронил бы),
+    state не объект, файла плана нет или он нечитаем,
+    нет секции `## files_touch`, секция пуста либо не разобрана парсером (проза без путей: «вне зоны: N» по ней
+    было бы ложью — оператор счёл бы СВОИ непокрытые правки чужими). Пути зоны — от корня репо, как у `path_in_zone`;
+    фильтр путей артефактов, как в `Pipeline._zone_from_plan`, не нужен: `gates_dirty_changes` артефакты не отдаёт."""
+    if not isinstance(st, dict):
+        return None
+    pv = st.get("plan_version")
+    if isinstance(pv, bool) or not isinstance(pv, int) or pv < 1:
+        return None
+    phase = st.get("phase")
+    accepted = phase in ("impl_pending", "impl", "done") or (phase == "needs_human" and needs_human_phase(st) == "impl")
+    if not accepted:
+        return None
+    try:
+        zone = parse_files_touch((Path(task_dir) / f"plan_v{pv}.md").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return None
+    return zone or None
+
+
+def gates_zone_split(paths: list[str], zone: list[str], limit: int = 5) -> str:
+    """Н63: «вне зоны серии: N (примеры), внутри зоны: M (примеры)» — по `path_in_zone`; пустая часть — без скобок."""
+    parts = []
+    for label, inside in (("вне зоны серии", False), ("внутри зоны", True)):
+        xs = [p for p in paths if path_in_zone(p, zone) == inside]
+        shown = f" ({', '.join(xs[:limit])}{' …' if len(xs) > limit else ''})" if xs else ""
+        parts.append(f"{label}: {len(xs)}{shown}")
+    return ", ".join(parts)
+
+
 def gates_expand_extra(repo: Path, path: str) -> list[str]:
     """--extra: файл → [файл]; каталог → его файлы под git (tracked + untracked, не игнорируемые;
     так `dashboard/` с 37 файлами не нужно перечислять, а node_modules/кэши не уезжают в копию)."""
@@ -9550,10 +9619,15 @@ def cmd_gates(cfg: dict, args, runner: Callable | None = None) -> int:
     dirty_n = len(d_left) + len(d_del)
     overlay = bool(getattr(args, "dirty", False))
     stale_warn = ""
+    zone_split = ""
     if dirty_n and not overlay and rc_r == 0 and rc_h == 0 and ref_sha.strip() == tree_head.strip():
         sample = ", ".join((d_left + d_del)[:5]) + (" …" if dirty_n > 5 else "")
+        # Н63: есть принятый план с зоной — счёт разбивается на «вне зоны серии / внутри зоны» (чужая грязь vs своя);
+        # зелёность гейта, `--dirty`/`--extra` и остальной текст не затронуты; нет зоны — прежний вывод байт-в-байт
+        zone = gates_series_zone(task_dir, st)
+        zone_split = gates_zone_split(d_left + d_del, zone) if zone else ""
         stale_warn = (f"ВНИМАНИЕ: ref={ref} НЕ содержит {dirty_n} незакоммиченных изменений дерева {src_tree} "
-                      f"({sample}) — гейты проверят БЕЙЗЛАЙН, а не код серии. Добавь --dirty (HEAD + "
+                      f"({zone_split or sample}) — гейты проверят БЕЙЗЛАЙН, а не код серии. Добавь --dirty (HEAD + "
                       f"незакоммиченное), либо --extra <файлы|каталоги>, либо сначала закоммить "
                       f"(commit-by-plan).")
 
@@ -9614,7 +9688,8 @@ def cmd_gates(cfg: dict, args, runner: Callable | None = None) -> int:
              f"{' …(+' + str(len(extras) - 20) + ')' if len(extras) > 20 else ''}"
              f"{f' dirty_overlay=+{len(d_up)}/-{len(d_del)}' if overlay else ''}")
         if stale_warn:
-            note(f"WARN: ref не содержит {dirty_n} незакоммиченных изменений — проверен бейзлайн, не код серии")
+            note(f"WARN: ref не содержит {dirty_n} незакоммиченных изменений"
+                 f"{f' ({zone_split})' if zone_split else ''} — проверен бейзлайн, не код серии")
         run = runner or _gates_default_runner
         red = False
         for step in steps:
@@ -9634,6 +9709,7 @@ def cmd_gates(cfg: dict, args, runner: Callable | None = None) -> int:
             red = red or rc != 0
         note("GATE_DONE")
         print(f"{'FAIL' if red else 'OK'}: логи {log_dir} ({'есть красный шаг' if red else 'все шаги зелёные'})")
+        print(f"сводка: {summary}")  # полный путь отдельной строкой: из строки «логи …» его собирали руками и ошибались
         if stale_warn:
             print(f"⚠ результат относится к ref={ref} БЕЗ {dirty_n} незакоммиченных изменений (см. ВНИМАНИЕ выше): "
                   f"зелёный гейт здесь не доказывает, что код серии чист")

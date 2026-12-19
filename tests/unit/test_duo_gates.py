@@ -471,3 +471,225 @@ def test_compat_state_json_parse(tmp_path: Path):
                          encoding="utf-8")
     st = duo.load_json(state_dst)
     assert st["task"] == "pipegates" and st["isolation"] == "worktree"
+
+
+# --- Н63: ВНИМАНИЕ гейта делит «незакоммиченное» на чужую и свою грязь по зоне плана серии -----
+
+
+PLAN_ZONE = "# План\n\n## files_touch\n\n- `src/*.py`\n\n## Шаги\n\n1. что-то\n"
+OLD_WARN_TAIL = (" — гейты проверят БЕЙЗЛАЙН, а не код серии. Добавь --dirty (HEAD + незакоммиченное), либо "
+                 "--extra <файлы|каталоги>, либо сначала закоммить (commit-by-plan).")
+
+
+def _zone_cfg(tmp_path: Path, repo: Path) -> dict:
+    cfg = _gcfg(tmp_path, repo)
+    cfg["gates"]["steps"] = [{"name": "x", "argv": ["true"], "pp": False, "timeout": 60}]
+    return cfg
+
+
+def _zone_repo(tmp_path: Path, plan: str | None = PLAN_ZONE, *, phase: str = "impl", plan_version=1,
+               **state) -> Path:
+    """Shared-серия demo; в базе app.py, old.py, src/a.py, src/b.py, план принят (по умолчанию фаза impl).
+    Грязь дописывает сам тест. `plan` — текст plan_v1.md (None — файла нет)."""
+    repo = _init_repo(tmp_path)
+    (repo / "src").mkdir()
+    for rel in ("app.py", "old.py", "src/a.py", "src/b.py"):
+        (repo / rel).write_text("v1", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "base")
+    td = _mk_task(repo, "demo")
+    fields = {"phase": phase, **state}
+    if plan_version is not None:
+        fields["plan_version"] = plan_version
+    _set_state(td, **fields)
+    if plan is not None:
+        (td / "plan_v1.md").write_text(plan, encoding="utf-8")
+    return repo
+
+
+def _foreign_dirt(repo: Path) -> None:
+    (repo / "app.py").write_text("v2", encoding="utf-8")          # M
+    (repo / "new.py").write_text("новый", encoding="utf-8")       # ??
+    (repo / "old.py").unlink()                                    # D
+
+
+def _gates_run(tmp_path: Path, repo: Path, capsys, *, dirty: bool = False, extra=None, runner_rc: int = 0):
+    ns = _gates_ns(extra=extra)
+    ns.dirty = dirty
+    runner = _fake_runner({"true": (runner_rc, "boom" if runner_rc else "ok")}, [])
+    rc = duo.cmd_gates(_zone_cfg(tmp_path, repo), ns, runner=runner)
+    return rc, capsys.readouterr().out
+
+
+def _warn_line(out: str) -> str:
+    lines = [ln for ln in out.splitlines() if ln.startswith("ВНИМАНИЕ")]
+    assert len(lines) == 1, out
+    return lines[0]
+
+
+def _summary_warn(repo: Path) -> str:
+    lines = [ln for ln in (_last_log_dir(repo) / "summary.txt").read_text(encoding="utf-8").splitlines()
+             if " WARN:" in ln]
+    assert len(lines) == 1, lines
+    return lines[0].split(" ", 1)[1]
+
+
+def test_gates_warning_splits_foreign_dirt_outside_series_zone(tmp_path: Path, capsys):
+    repo = _zone_repo(tmp_path)
+    _foreign_dirt(repo)
+    rc, out = _gates_run(tmp_path, repo, capsys)
+    assert rc == 0                                                # зелёность гейта не затронута
+    assert _warn_line(out) == (f"ВНИМАНИЕ: ref=HEAD НЕ содержит 3 незакоммиченных изменений дерева {repo} "
+                               f"(вне зоны серии: 3 (app.py, new.py, old.py), внутри зоны: 0){OLD_WARN_TAIL}")
+    assert "⚠ результат относится к ref=HEAD БЕЗ 3 незакоммиченных изменений" in out     # итоговая строка на месте
+    assert _summary_warn(repo) == ("WARN: ref не содержит 3 незакоммиченных изменений "
+                                   "(вне зоны серии: 3 (app.py, new.py, old.py), внутри зоны: 0) "
+                                   "— проверен бейзлайн, не код серии")
+
+
+def test_gates_warning_splits_dirt_inside_series_zone(tmp_path: Path, capsys):
+    repo = _zone_repo(tmp_path)
+    (repo / "src" / "a.py").write_text("v2", encoding="utf-8")        # M
+    (repo / "src" / "c.py").write_text("новый", encoding="utf-8")     # ??
+    (repo / "src" / "b.py").unlink()                                  # D
+    rc, out = _gates_run(tmp_path, repo, capsys)
+    assert rc == 0
+    assert _warn_line(out) == (f"ВНИМАНИЕ: ref=HEAD НЕ содержит 3 незакоммиченных изменений дерева {repo} "
+                               f"(вне зоны серии: 0, внутри зоны: 3 (src/a.py, src/c.py, src/b.py)){OLD_WARN_TAIL}")
+    assert "вне зоны серии: 0, внутри зоны: 3 (src/a.py, src/c.py, src/b.py)" in _summary_warn(repo)
+
+
+def test_gates_warning_splits_mixed_dirt(tmp_path: Path, capsys):
+    repo = _zone_repo(tmp_path)
+    (repo / "app.py").write_text("v2", encoding="utf-8")              # чужое
+    (repo / "src" / "a.py").write_text("v2", encoding="utf-8")        # своё
+    (repo / "src" / "c.py").write_text("новый", encoding="utf-8")     # своё
+    _, out = _gates_run(tmp_path, repo, capsys)
+    assert "(вне зоны серии: 1 (app.py), внутри зоны: 2 (src/a.py, src/c.py))" in _warn_line(out)
+    assert "(вне зоны серии: 1 (app.py), внутри зоны: 2 (src/a.py, src/c.py))" in _summary_warn(repo)
+
+
+def test_gates_warning_split_truncates_long_lists_like_before(tmp_path: Path, capsys):
+    repo = _zone_repo(tmp_path)
+    for i in range(1, 8):
+        (repo / f"f{i}.py").write_text("x", encoding="utf-8")
+    _, out = _gates_run(tmp_path, repo, capsys)
+    assert "НЕ содержит 7 незакоммиченных" in _warn_line(out)
+    assert "(вне зоны серии: 7 (f1.py, f2.py, f3.py, f4.py, f5.py …), внутри зоны: 0)" in _warn_line(out)
+
+
+def test_gates_warning_split_still_excludes_extra_covered_and_keeps_red_rc(tmp_path: Path, capsys):
+    repo = _zone_repo(tmp_path)
+    _foreign_dirt(repo)
+    rc, out = _gates_run(tmp_path, repo, capsys, extra=["new.py"], runner_rc=1)
+    assert rc == 1                                                # красный шаг — rc=1, как и без зоны
+    assert "НЕ содержит 2 незакоммиченных" in _warn_line(out)     # new.py накладывает --extra
+    assert "(вне зоны серии: 2 (app.py, old.py), внутри зоны: 0)" in _warn_line(out)
+
+
+def test_gates_dirty_overlay_has_no_warning_and_no_split(tmp_path: Path, capsys):
+    repo = _zone_repo(tmp_path)
+    _foreign_dirt(repo)
+    rc, out = _gates_run(tmp_path, repo, capsys, dirty=True)
+    assert rc == 0 and "ВНИМАНИЕ" not in out and "вне зоны" not in out and "⚠" not in out
+    assert "WARN" not in (_last_log_dir(repo) / "summary.txt").read_text(encoding="utf-8")
+
+
+OLD_WARN = (f"ВНИМАНИЕ: ref=HEAD НЕ содержит 3 незакоммиченных изменений дерева {{repo}} "
+            f"(app.py, new.py, old.py){OLD_WARN_TAIL}")
+OLD_SUMMARY = "WARN: ref не содержит 3 незакоммиченных изменений — проверен бейзлайн, не код серии"
+
+
+def _unreadable_plan(repo: Path) -> None:
+    (repo / "pipeline" / "demo" / "plan_v1.md").write_bytes(b"\xff\xfe\x00## files_touch\n- `src/*.py`\n\xc3\x28")
+
+
+def _no_state(repo: Path) -> None:
+    (repo / "pipeline" / "demo" / "state.json").unlink()
+
+
+def _plan_is_a_directory(repo: Path) -> None:
+    (repo / "pipeline" / "demo" / "plan_v1.md").unlink()
+    (repo / "pipeline" / "demo" / "plan_v1.md").mkdir()
+
+
+@pytest.mark.parametrize("label, kw, mutate", [
+    ("нет файла плана (solo)", {"plan": None}, None),
+    ("в плане нет секции files_touch", {"plan": "# План\n\nпросто текст\n"}, None),
+    ("секция files_touch пуста", {"plan": "# План\n\n## files_touch\n\n## Шаги\n\n1. x\n"}, None),
+    ("секция — проза без путей",
+     {"plan": "# План\n\n## files_touch\n\nМеняем только описание, список путей не задан.\n\n## Шаги\n"}, None),
+    ("plan_version нет в state", {"plan_version": None}, None),
+    ("plan_version — мусор", {"plan_version": "x"}, None),
+    ("plan_version — 0", {"plan_version": 0}, None),
+    ("plan_version — отрицательная", {"plan_version": -1}, None),
+    ("plan_version — дробь (int() дал бы 1)", {"plan_version": 1.5}, None),
+    ("plan_version — bool (int(True) = 1)", {"plan_version": True}, None),
+    ("plan_version — строка с числом", {"plan_version": "1"}, None),
+    ("plan_version — бесконечность (1e309 в JSON; int() бросил бы OverflowError)",
+     {"plan_version": float("inf")}, None),
+    ("state.json отсутствует", {}, _no_state),
+    ("план не принят: фаза plan", {"phase": "plan"}, None),
+    ("needs_human из фазы плана", {"phase": "needs_human", "stop_reason": "эскалация: plan не сходится 2 итераций",
+                                   "escalated_phase": "plan"}, None),
+    ("needs_human без известной фазы", {"phase": "needs_human", "stop_reason": "бюджет исчерпан"}, None),
+    ("план нечитаем (не UTF-8)", {}, _unreadable_plan),
+    ("plan_vN.md — каталог", {}, _plan_is_a_directory),
+])
+def test_gates_warning_without_usable_zone_is_the_old_text_byte_for_byte(tmp_path: Path, capsys, label, kw, mutate):
+    repo = _zone_repo(tmp_path, **kw)
+    if mutate:
+        mutate(repo)
+    _foreign_dirt(repo)
+    rc, out = _gates_run(tmp_path, repo, capsys)
+    assert rc == 0, label
+    assert _warn_line(out) == OLD_WARN.format(repo=repo), label
+    assert _summary_warn(repo) == OLD_SUMMARY, label
+    assert "вне зоны" not in out, label
+
+
+@pytest.mark.parametrize("state", [
+    {"phase": "impl_pending"},
+    {"phase": "impl"},
+    {"phase": "done"},
+    {"phase": "needs_human", "stop_reason": "эскалация: impl не сходится 2 итераций — см. escalation.md",
+     "escalated_phase": "impl"},
+    {"phase": "needs_human", "stop_reason": "лимит итераций имплементации", "halt": {"phase": "impl"}},
+])
+def test_gates_warning_splits_for_every_state_with_an_accepted_plan(tmp_path: Path, capsys, state):
+    repo = _zone_repo(tmp_path, **state)
+    _foreign_dirt(repo)
+    _, out = _gates_run(tmp_path, repo, capsys)
+    assert "(вне зоны серии: 3 (app.py, new.py, old.py), внутри зоны: 0)" in _warn_line(out), state
+
+
+def test_gates_warning_split_in_a_worktree_series(tmp_path: Path, capsys):
+    # серия с isolation=worktree: REF по умолчанию — ветка серии, зона читается из state/плана той же серии
+    repo = _gate_repo(tmp_path)                                  # dirty.txt — неотслеживаемое в дереве
+    td = repo / "pipeline" / "demo"
+    _set_state(td, plan_version=1)
+    (td / "plan_v1.md").write_text("## files_touch\n\n- `feature.txt`\n", encoding="utf-8")
+    cfg = _zone_cfg(tmp_path, repo)
+    assert duo.cmd_gates(cfg, _gates_ns(), runner=_fake_runner({}, [])) == 0
+    out = capsys.readouterr().out
+    assert "(вне зоны серии: 1 (dirty.txt), внутри зоны: 0)" in _warn_line(out)
+
+
+# --- Н63/D: итоговая сводка — отдельной строкой с полным путём ------------------------------------
+
+
+def test_gates_summary_path_is_printed_as_its_own_line(tmp_path: Path, capsys):
+    repo = _zone_repo(tmp_path)                                   # дерево чистое: ВНИМАНИЯ нет
+    rc, out = _gates_run(tmp_path, repo, capsys)
+    assert rc == 0 and "ВНИМАНИЕ" not in out
+    summary = _last_log_dir(repo) / "summary.txt"
+    lines = out.splitlines()
+    assert f"сводка: {summary}" in lines                          # строка целиком — путь можно копировать
+    assert lines.index(f"сводка: {summary}") == next(i for i, ln in enumerate(lines) if ln.startswith("OK: логи")) + 1
+    assert "GATE_DONE" in summary.read_text(encoding="utf-8")
+
+
+def test_gates_dry_run_does_not_print_the_summary_line(tmp_path: Path, capsys):
+    repo = _zone_repo(tmp_path)
+    assert duo.cmd_gates(_zone_cfg(tmp_path, repo), _gates_ns(dry_run=True), runner=_fake_runner({}, [])) == 0
+    assert "сводка:" not in capsys.readouterr().out

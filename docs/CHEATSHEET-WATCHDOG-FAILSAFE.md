@@ -27,7 +27,7 @@
 | слой | кто | для кого | что делает |
 |---|---|---|---|
 | 1 | `duo_pipeline.py wait --task X` | **агент/скрипт помощника** | блокирует до остановки/приёмки; последняя строка `WAIT-RESULT: done\|impl_pending\|halted\|dead\|idle\|timeout …`, код выхода 0/0/10/11/12/13 |
-| 2 | `duo_pipeline.py supervise` (systemd-timer, раз в 2 мин) | **человек/автопилот** | `dead`/`halted` → алерт (один раз на событие) и авто-возобновление `transport`/`crash` (≤ `max_resumes` за окно); `done`/`impl_pending` → уведомление |
+| 2 | `duo_pipeline.py supervise` (systemd-timer, раз в 2 мин) | **человек/автопилот** | `dead`/`halted` → алерт (один раз на событие) и авто-возобновление `transport`/`crash` (≤ `max_resumes` за окно); `done`/`impl_pending` → уведомление; `needs_human` без `halt` (эскалация, лимит solo) → уведомление «ЭСКАЛАЦИЯ — решение за человеком» (без авто-возобновления) |
 | 3 | `status --all` / `status --task X` | кто угодно | колонка «процесс» (running/dead/halted/idle/done), в `--task` — `lock`, возраст state, причина остановки |
 
 ### Слой 1: `wait` вместо самодельного bash-цикла + `notify_on_output`
@@ -64,7 +64,7 @@ duo supervise --dry-run   # что сделал бы надзор (ничего 
 
 - без состояния между тиками (дедупликация алертов и счётчики авто-возобновлений — в
   `~/.local/state/duo-supervisor/state.json`, **вне репозитория**: GitGuard вычищает посторонние untracked-файлы
-  под `pipeline/`); первый тик — baseline (о прошлых `done`/`impl_pending` молчит);
+  под `pipeline/`); первый тик — baseline (о прошлых `done`/`impl_pending` молчит; об эскалации `needs_human` без `halt` — НЕ молчит, и возраст серии не ограничивает: решение за человеком нужно сейчас);
 - `KillMode=process` в `duo-supervise.service` — обязателен: иначе systemd убьёт вместе с oneshot-сервисом
   оркестратор, который supervise запустил detached;
 - авто-возобновляются **только** `transport`/`crash` (`supervisor.auto_resume_kinds`); `limit`, `budget`,
@@ -132,7 +132,7 @@ rc=0)` / `НЕ доставлено: <причина: нет notify-send, тай
 `duo status --all`: смотрите их сами.
 
 **Где искать, было ли уведомление о завершении.** Не в `orchestrator.log`: оркестратор сам уведомляет только об
-остановках (`СТОП`), а о `done`/`impl_pending` — надзор, и его след лишь в журнале systemd
+остановках (`СТОП`), а о `done`/`impl_pending`/эскалации — надзор, и его след лишь в журнале systemd
 (`journalctl --user -u duo-supervise.service | grep SUPERVISE`). Полевой разбор 20.11.2026: оператор не нашёл в
 `orchestrator.log` строк `УВЕДОМЛЕНИЕ` и счёл, что уведомлений не было, — а надзор доставил их через 15 секунд
 после завершения. Серия, подключённая `setup --no-register`, надзором не охватывается: её сторож — только ваш
