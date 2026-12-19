@@ -44,6 +44,11 @@ LIMIT_VARS = {
     "claude_env_full": ("CLAUDE_STREAM_IDLE_TIMEOUT_MS", "CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS"),
 }
 PROFILE_KEYS = {"claude": ("driver", "claude_config_dir", "claude_bin"), "agy": ("driver", "command")}
+# драйверы, допущенные к сериям (планам прогона и профилям). Реестр DRIVER_FACTORIES шире: codex («волна 0» —
+# офлайн-адаптер) зарегистрирован, но к сериям не допущен до живых проб оператора
+PLAN_DRIVERS = ("claude", "agy")
+# launch-ключи секции `codex`, которые routed-серии берут ТОЛЬКО из снимка машинного слоя (как expert.agy)
+CODEX_LAUNCH_KEYS = ("command", "reviewer_args")
 TARGET_KEYS = ("profile", "model", "effort", "style")
 ROUTING_KEYS = ("version", "enabled", "targets", *SCENARIOS)
 ROUTING_LOG_NAME = "_routing.jsonl"
@@ -60,9 +65,22 @@ def _make_agy(core, pcfg: dict):
     return _agy_transport(core).AgyClient(core, pcfg, "expert", routed=True)
 
 
+def _codex_transport(core):
+    """Модуль codex_transport (ленивый импорт соседнего модуля — как agy_transport)."""
+    if str(core.SCRIPT_DIR) not in sys.path:
+        sys.path.insert(0, str(core.SCRIPT_DIR))
+    import codex_transport
+    return codex_transport
+
+
+def _make_codex(core, pcfg: dict):
+    return _codex_transport(core).CodexClient(core, pcfg)
+
+
 # драйвер → фабрика (core, cfg профиля) -> транспорт с контрактом call()/reset_call_stats/take_call_stats/take_call_meta.
-# Новый харнесс (codex) — адаптер + фабрика здесь; тесты подменяют фабрики поддельными драйверами
-DRIVER_FACTORIES = {"claude": _make_claude, "agy": _make_agy}
+# Новый харнесс — адаптер + фабрика здесь; тесты подменяют фабрики поддельными драйверами. codex зарегистрирован, но
+# к сериям не допущен (PLAN_DRIVERS)
+DRIVER_FACTORIES = {"claude": _make_claude, "agy": _make_agy, "codex": _make_codex}
 
 
 # --- снимок машинного слоя и профили ---------------------------------------------------------------------------
@@ -94,7 +112,11 @@ def profiles_problems(core, cfg: dict) -> list[str]:
             bad.append(f"profiles.{name} должен быть объектом")
             continue
         driver = p.get("driver")
-        if driver not in PROFILE_KEYS:
+        if isinstance(driver, str) and driver in DRIVER_FACTORIES and driver not in PLAN_DRIVERS:
+            bad.append(f"profiles.{name}.driver: драйвер {driver} зарегистрирован, но к сериям не допущен "
+                       f"(волна 0: офлайн-адаптер); допустимы {'|'.join(PLAN_DRIVERS)}")
+            continue
+        if not isinstance(driver, str) or driver not in PROFILE_KEYS:
             bad.append(f"profiles.{name}.driver: ожидается claude|agy, получено {driver!r}")
             continue
         for k, v in p.items():
@@ -205,6 +227,19 @@ def profile_cfg(core, cfg: dict, name: str) -> tuple[dict, list[str]]:
         notes.append("expert.agy из конфига проекта не действует для routed-серий (берётся из машинного слоя)")
     expert["agy"] = params["agy"]
     out["expert"] = expert
+    # секция codex: launch-ключи (command, reviewer_args) — из снимка машинного слоя (нет в снимке — умолчание адаптера) для
+    # ЛЮБОГО профиля (именованный профиль их не переопределяет), прочее (prices, idle_min_sec) — как в итоговом cfg
+    codex = copy.deepcopy(out["codex"]) if isinstance(out.get("codex"), dict) else {}
+    machine_codex = m.get("codex") if isinstance(m.get("codex"), dict) else {}
+    if isinstance(cfg.get("codex"), dict) \
+            and any(cfg["codex"].get(k) != machine_codex.get(k) for k in CODEX_LAUNCH_KEYS if k in cfg["codex"]):
+        notes.append("codex.command/reviewer_args из конфига проекта не действуют для routed-серий (берутся из машинного слоя)")
+    for key in CODEX_LAUNCH_KEYS:
+        if key in machine_codex:
+            codex[key] = copy.deepcopy(machine_codex[key])
+        else:
+            codex.pop(key, None)
+    out["codex"] = codex
     out["effort"] = {}
     for sec in ("gemini", "pair2"):                       # режимные переопределения agy к routed не относятся
         if isinstance(out.get(sec), dict):
@@ -576,8 +611,10 @@ def validate_saved_plan(core, plan, state: dict) -> list[str]:
             if not _non_empty_str(a.get(f)):
                 bad.append(f"{key}.{f}: ожидается непустая строка, получено {a.get(f)!r}")
         driver = a.get("driver")
-        if driver not in DRIVER_FACTORIES:
-            bad.append(f"{key}.driver: неизвестный драйвер {driver!r}")
+        if driver not in PLAN_DRIVERS:
+            why = ("зарегистрирован, но к сериям не допущен" if isinstance(driver, str) and driver in DRIVER_FACTORIES
+                   else "неизвестный драйвер")
+            bad.append(f"{key}.driver: {why} {driver!r}")
             continue
         eff = a.get("effort", "")
         if not isinstance(eff, str) or eff not in ("", *core.EFFORT_LEVELS):

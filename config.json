@@ -81,6 +81,13 @@
   },
   "routing": {},
   "profiles": {},
+  "codex": {
+    "command": "codex",
+    "reviewer_args": [],
+    "idle_min_sec": 600,
+    "prices": [],
+    "_comment": "третий харнесс — Codex CLI (codex_transport.py, «волна 0»: офлайн-адаптер, к сериям НЕ допущен — routing.PLAN_DRIVERS; роли и допуск — следующая волна после живых проб оператора, docs/ARCH-MULTI-HARNESS.md, docs/CODEX-WAVE0-REPORT.md). command — имя/путь CLI: обёртку конкретной машины задавай в МАШИННОМ слое (~/.config/duo-pipeline/config.json); routed-серии берут command и reviewer_args только оттуда, проектный .duo/config.json на них не влияет. reviewer_args — закрытый список (--ignore-user-config, --ignore-rules); модель (-m), песочницу read-only, политику одобрений (-c approval_policy=\"never\") и формат вывода (--json) задаёт адаптер. idle_min_sec — нижняя граница отсечки по тишине. prices — USD за 1 млн токенов (match: фрагмент имени модели без регистра и разделителей; побеждает первая строка), пуста намеренно (прайс не подтверждён): вызов считается по токенам, цена $0 и предупреждение в логе."
+  },
   "parallel": {
     "shared_ok": [],
     "sync_base_at_impl": true,

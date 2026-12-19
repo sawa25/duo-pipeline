@@ -1,0 +1,8 @@
+error: unexpected argument '--no-such-flag-zz' found
+
+  tip: to pass '--no-such-flag-zz' as a value, use '-- --no-such-flag-zz'
+
+Usage: codex exec [OPTIONS] [PROMPT]
+       codex exec [OPTIONS] <COMMAND> [ARGS]
+
+For more information, try '--help'.

@@ -251,6 +251,13 @@ DEFAULTS = {
     # {"driver": "claude", "claude_config_dir"?, "claude_bin"?} | {"driver": "agy", "command"?}. Встроенные
     # профили `claude` и `agy` существуют всегда — их параметры берутся из claude_config_dir/claude_bin/expert.agy
     "profiles": {},
+    # третий харнесс — Codex CLI (codex_transport.py, «волна 0»: офлайн-адаптер; к сериям НЕ допущен — routing.PLAN_DRIVERS).
+    # command и reviewer_args — МАШИННЫЙ слой (обёртку конкретной машины задавай в ~/.config/duo-pipeline/config.json):
+    # routed-серии берут их из снимка машинного слоя, проектный .duo/config.json на них не влияет. reviewer_args —
+    # закрытый список (--ignore-user-config, --ignore-rules); модель, песочницу read-only, политику одобрений и формат
+    # вывода задаёт адаптер. prices — как expert.prices (USD за 1 млн токенов; match — фрагмент имени модели);
+    # таблица пуста намеренно (прайс не подтверждён): вызов считается по токенам, цена $0 и предупреждение в логе.
+    "codex": {"command": "codex", "reviewer_args": [], "idle_min_sec": 600, "prices": []},
     # параллельные серии (git.isolation=worktree): защита от пересечения зон записи
     "parallel": {
         "shared_ok": [],                # globs «горячих» файлов, пересечение по которым не блокирует
@@ -1077,9 +1084,9 @@ RESERVED_CFG_KEYS = ("_machine_launch", "_profiles_project_ignored")
 
 def machine_snapshot(cfg: dict) -> dict:
     """Снимок параметров запуска из МАШИННОГО слоя (инструмент + пользователь, без проектного): claude_bin,
-    claude_config_dir, expert.agy, profiles, claude_env_plan/full. Профили routed-серий собираются только из него:
-    проект не может подменить исполняемый файл/профиль CLI/команду agy своим `.duo/config.json`. `profiles`
-    хранится как есть (тип проверяется лениво — routing.profiles_problems)."""
+    claude_config_dir, expert.agy, codex (command, reviewer_args), profiles, claude_env_plan/full. Профили routed-серий
+    собираются только из него: проект не может подменить исполняемый файл/профиль CLI/команду agy и codex своим
+    `.duo/config.json`. `profiles` хранится как есть (тип проверяется лениво — routing.profiles_problems)."""
     expert = cfg.get("expert") if isinstance(cfg.get("expert"), dict) else {}
     agy = expert.get("agy") if isinstance(expert.get("agy"), dict) else {}
     cdir = cfg.get("claude_config_dir")
@@ -1090,6 +1097,7 @@ def machine_snapshot(cfg: dict) -> dict:
         return json.loads(json.dumps(v)) if isinstance(v, dict) else {}
 
     return {"claude_bin": cfg.get("claude_bin"), "claude_config_dir": cdir, "agy": _dict(agy),
+            "codex": _dict(cfg.get("codex")),
             "profiles": json.loads(json.dumps(cfg.get("profiles"))),
             "claude_env_plan": _dict(cfg.get("claude_env_plan")), "claude_env_full": _dict(cfg.get("claude_env_full"))}
 

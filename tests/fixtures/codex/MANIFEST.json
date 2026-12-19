@@ -1,0 +1,116 @@
+{
+  "approval_never_no_commands": {
+    "note": "-c approval_policy=never + effort low: stderr пуст, событий command_execution нет",
+    "origin": "real",
+    "probe": "П10",
+    "rc": 0
+  },
+  "cut_midline": {
+    "note": "префикс, ПОЛУЧЕННЫЙ читателем до SIGKILL (читатель сам выбрал момент обрыва); без дочитывания канала нельзя утверждать, что процесс не успел записать остаток строки; текст финала уже целиком, закрывающих скобок нет",
+    "origin": "real",
+    "probe": "П13",
+    "rc": -9
+  },
+  "flag_error": {
+    "note": "ошибка флага clap; stdout пуст",
+    "origin": "real",
+    "probe": "П4",
+    "rc": 2
+  },
+  "killed_between_events": {
+    "note": "SIGKILL группы между событиями; финала и turn.completed нет",
+    "origin": "real",
+    "probe": "П3",
+    "rc": -9
+  },
+  "resume_ephemeral_missing": {
+    "note": "resume нити, созданной с --ephemeral, процесс которой затем убит: rollout не найден; одной пробой нельзя разделить причины (ephemeral или обрыв), адаптер --ephemeral не использует",
+    "origin": "real",
+    "probe": "П15",
+    "rc": 1
+  },
+  "resume_fourth_turn": {
+    "note": "четвёртая точка накопительного usage (тривиальный ход)",
+    "origin": "real",
+    "probe": "П11",
+    "rc": 0
+  },
+  "resume_missing": {
+    "note": "нет нити: stdout пуст, ошибка только в stderr",
+    "origin": "real",
+    "probe": "П6",
+    "rc": 1
+  },
+  "resume_success": {
+    "note": "resume T1: тот же thread_id; usage накопительный",
+    "origin": "real",
+    "probe": "П5",
+    "rc": 0
+  },
+  "success": {
+    "note": "успех, thread T1; WARNING политики нити и ERROR-строка обновления моделей в stderr",
+    "origin": "real",
+    "probe": "П1",
+    "rc": 0
+  },
+  "success_no_trailing_newline": {
+    "note": "реальный успех без завершающего перевода строки на EOF (полный объект)",
+    "origin": "derived",
+    "probe": "П1",
+    "rc": 0
+  },
+  "synthetic_tool_completed": {
+    "note": "УСПЕШНЫЙ command_execution: формат — ГИПОТЕЗА (живьём не получен, песочница не запускает команды)",
+    "origin": "synthetic",
+    "probe": "—",
+    "rc": 0
+  },
+  "synthetic_wrapper_abort_second": {
+    "note": "второй вариант ABORT по тексту исходника обёртки; живьём не получен",
+    "origin": "synthetic",
+    "probe": "—",
+    "rc": 1
+  },
+  "synthetic_wrapper_noise_stdout": {
+    "note": "шум обёртки в stdout вперемешку с событиями: в живых пробах НЕ наблюдался (защитная фикстура)",
+    "origin": "synthetic",
+    "probe": "—",
+    "rc": 0
+  },
+  "tools_rejected": {
+    "note": "resume T1, две отклонённые команды (status failed, exit_code null) + final_answer",
+    "origin": "real",
+    "probe": "П7",
+    "rc": 0
+  },
+  "tools_rejected_fresh": {
+    "note": "верхнеуровневый -a never перед exec: предупреждение о политике нити сохранено, запросы одобрения отклонены, команды failed (причину по захвату не установить)",
+    "origin": "real",
+    "probe": "П9",
+    "rc": 0
+  },
+  "truncated_usage_line": {
+    "note": "срез реального успеха внутри строки turn.completed (без \\n); код выхода -9 задан ИСКУССТВЕННО (у исходного захвата он 0): срез моделирует обрыв, а не реальный запуск",
+    "origin": "derived",
+    "probe": "П1",
+    "rc": -9
+  },
+  "turn_failed_bad_effort": {
+    "note": "невалидный effort: message — JSON внутри строки, status 400",
+    "origin": "real",
+    "probe": "П14",
+    "rc": 1
+  },
+  "turn_failed_model": {
+    "note": "error-item ДО turn.started — не отказ; отказ — turn.failed",
+    "origin": "real",
+    "probe": "П2",
+    "rc": 1
+  },
+  "wrapper_abort": {
+    "note": "аварийный вывод обёртки (подменённое окружение процесса); имена обёртки и службы заменены нейтральными",
+    "origin": "real",
+    "probe": "П12",
+    "rc": 1
+  }
+}
