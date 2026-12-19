@@ -6,6 +6,13 @@ pair2) и повторных запросов (заглушка, пустое р
 
 Если текст промпта правится осознанно — обнови GOLDEN (и `PROMPT_TEMPLATE_REV` в оркестраторе: ключ кэша раундов
 должен измениться).
+
+Что именно снимает GOLDEN: `collect` строит cfg БЕЗ ключа `review` (как `_cfg` дуэт-тестов; `load_config` с дефолтами
+config.json не вызывается), поэтому `plan_triage_enabled`/`impl_strict_enabled` ложны, и ВСЕ записи GOLDEN — байты промптов
+БЕЗ политик приёмки (legacy). Правки текстов политик (п.7 impl «покрытие тестами», п.9 plan «не расширяй ТЗ», блок покрытия в
+отчёте исполнителя) эти записи НЕ меняют — их неизменность и есть доказательство, что legacy-пути не тронуты. Промпты С
+политиками (то, что получают серии по умолчанию: дефолт `triage`/`strict`) снимает отдельный набор GOLDEN_POLICY, legacy-промпты
+исполнителя — GOLDEN_EXECUTOR_LEGACY (ниже); набор имён = прежние ∪ новые, пересечений нет.
 """
 
 from __future__ import annotations
@@ -63,15 +70,17 @@ def _review(r, repo, td, members, phase="plan", rel="pipeline/demo/plan_v1.md"):
                     rev_file=td / "rev001.md", guard=duo.GitGuard(repo), artifacts_rel="pipeline/demo")
 
 
-def collect(tmp_path: Path) -> dict[str, list[str]]:
-    """Сценарий → отсортированный список sha256 промптов (порядок вызовов дуэта зависит от потоков)."""
+def collect(tmp_path: Path, review: dict | None = None) -> dict[str, list[str]]:
+    """Сценарий → отсортированный список sha256 промптов (порядок вызовов дуэта зависит от потоков).
+    review=None — cfg без ключа `review` (политик нет); иначе — секция `review` дуэт-конфига (политики приёмки)."""
     out: dict[str, list[str]] = {}
+    over = None if review is None else {"review": review}
 
     def run(name: str, transport, members, *, phase="plan", rel="pipeline/demo/plan_v1.md", agy_mode="",
             expect_error=None):
         sub = tmp_path / name
         sub.mkdir()
-        r, repo, td = _reviewer(sub, transport, agy_mode=agy_mode)
+        r, repo, td = _reviewer(sub, transport, agy_mode=agy_mode, cfg_over=over)
         if expect_error:
             with pytest.raises(expect_error):
                 _review(r, repo, td, members, phase, rel)
@@ -180,3 +189,159 @@ def test_review_prompts_are_byte_identical_to_the_snapshot_taken_before_routing(
     assert set(got) == set(GOLDEN), sorted(set(got) ^ set(GOLDEN))
     for name in got:
         assert got[name] == GOLDEN[name], f"промпты сценария {name} изменились"
+
+
+# ---------------------------------------------------------------------------
+# Политики приёмки (review.plan_policy="triage", review.impl_policy="strict" — дефолты config.json)
+# ---------------------------------------------------------------------------
+
+LEGACY_REVIEW = {"plan_policy": "legacy", "impl_policy": "legacy"}
+POLICY_REVIEW = {"plan_policy": "triage", "impl_policy": "strict"}
+# Прежние 18 сценариев GOLDEN — литералом: расширение набора не должно молча переименовать или потерять ни одного.
+PRIOR_SCENARIOS = frozenset({
+    "duo_plan", "duo_impl", "pair_plan", "pair_impl", "pair_stub_retry", "pair_empty_guard",
+    "expert_plan", "expert_impl", "expert_stub_retry", "expert_empty_guard",
+    "gemini_plan", "gemini_impl", "gemini_stub_retry", "gemini_empty_guard",
+    "pair2_plan", "pair2_impl", "pair2_stub_retry", "pair2_empty_guard",
+})
+POLICY_PICK = {"duo_plan": "duo_plan_triage", "duo_impl": "duo_impl_strict", "pair_plan": "pair_plan_triage",
+               "pair_impl": "pair_impl_strict", "expert_plan": "expert_plan_triage", "expert_impl": "expert_impl_strict"}
+# коды анкоров новых пунктов (тексты — в test_duo_plan_policy.py)
+COVERAGE_ANCHOR, SCOPE_ANCHOR, COVERAGE_EXEC_ANCHOR = "не доказательство покрытия", "Не расширяй ТЗ", "отдельным блоком покрытие"
+
+
+def _h(text: str, tmp_path: Path) -> list[str]:
+    return [hashlib.sha256(_norm(text, tmp_path).encode("utf-8")).hexdigest()]
+
+
+def collect_policy(tmp_path: Path) -> dict[str, list[str]]:
+    """Промпты ревью с политиками: председатель/проверяющий pair/эксперт (claude-словарь блока: legacy-expert без routing),
+    блоки `_checks_blocks` для claude- и нейтрального (участник routed-серии на agy) председателя, промпты исполнителя."""
+    from tests.unit.test_duo_plan_policy import _executor_impl_prompts, _executor_prompt
+
+    (tmp_path / "all").mkdir()
+    base = collect(tmp_path / "all", POLICY_REVIEW)
+    out = {new: base[old] for old, new in POLICY_PICK.items()}
+    sub = tmp_path / "checks"
+    sub.mkdir()
+    r, _repo, _td = _reviewer(sub, ScriptedTransport(), cfg_over={"review": POLICY_REVIEW})
+    out["checks_plan_triage_claude"] = _h(r._checks_blocks("plan", "pipeline/demo/plan_v1.md", "alpha"), sub)
+    r.routing = {"assignments": {"reviewer:alpha": {"driver": "agy"}}}            # участник routed-серии на agy: нейтральный словарь
+    out["checks_plan_triage_neutral"] = _h(r._checks_blocks("plan", "pipeline/demo/plan_v1.md", "alpha"), sub)
+    out["checks_impl_strict"] = _h(r._checks_blocks("impl", "pipeline/demo/impl_report_v1.md", "alpha"), sub)
+    ex = tmp_path / "executor"
+    ex.mkdir()
+    p_impl, p_rev = _executor_impl_prompts(ex, review=POLICY_REVIEW)
+    out["executor_implement_strict"], out["executor_revise_impl_strict"] = _h(p_impl, ex), _h(p_rev, ex)
+    out["executor_revise_plan_triage"] = _h(_executor_prompt(ex, review=POLICY_REVIEW), ex)
+    return out
+
+
+def collect_executor_legacy(tmp_path: Path, over: dict) -> dict[str, list[str]]:
+    from tests.unit.test_duo_plan_policy import _executor_impl_prompts, _executor_prompt
+
+    p_impl, p_rev = _executor_impl_prompts(tmp_path, **over)
+    return {"executor_implement": _h(p_impl, tmp_path), "executor_revise_impl": _h(p_rev, tmp_path),
+            "executor_revise_plan": _h(_executor_prompt(tmp_path, **over), tmp_path)}
+
+
+# Версия шаблонов, при которой снят GOLDEN_POLICY: правишь хэши политик — бампай PROMPT_TEMPLATE_REV и это число вместе.
+GOLDEN_TEMPLATE_REV = 2
+
+# Снято ПОСЛЕ правок «покрытие изменённого поведения тестами» (п.7 impl + блок отчёта исполнителя) и «не расширяй ТЗ»
+# (п.9 plan; заглушка → п.10; нейтральный блок пересобран по новому якорю). Прежних значений у этих записей нет: политик в GOLDEN нет.
+# Что изменилось против состояния ДО правок (префиксы sha256, те же сценарии на старом коде): duo_plan_triage — ровно один хэш
+# (председатель: 5f4b740b → 199372e9; R1–R3 участников без изменений); duo_impl_strict — ровно один (председатель: 3e3ca012 → a45eb37b);
+# pair_*/expert_*/checks_*/executor_implement|revise_impl_strict — единственный хэш каждого сменился (п.7 impl, п.9/10 plan, блок
+# покрытия исполнителя); executor_revise_plan_triage (5f222978) — НЕ изменился: правила правки плана этой правкой не затронуты.
+GOLDEN_POLICY: dict[str, list[str]] = {
+    "duo_plan_triage": [
+        "0a43c83693481f81d5875e71763862c93178f5772c2fdc16eedccaf8c4e93e40",
+        "199372e96fb096969158e1797c488d83a1bcf029417e8e8abb148cef1d7ff46f",
+        "62d74361d88991ec3a4e7bb3a16c887bee414c001ed2aca053ca0be7eabb2f62",
+        "898cfdfc219ef4c75ad96cecc5e8cd6349d6522749b89567d6aff19dd8ba1fb7",
+        "a95d0b086dea26bfbb3eea0a56d229363db6d0354dc5be69d7d59c2954978658",
+        "d0088c31c57d4396ce51506ec5b20bd8c3fe6fd415832fbcc38953196dbcb522",
+        "d0088c31c57d4396ce51506ec5b20bd8c3fe6fd415832fbcc38953196dbcb522",
+    ],
+    "duo_impl_strict": [
+        "3b4d3ea136da25b2abb598e9a2c260ca5b5cce83a2b8e42d08ac3cac33ff6485",
+        "62d74361d88991ec3a4e7bb3a16c887bee414c001ed2aca053ca0be7eabb2f62",
+        "89241f63de720268bc9c31a2d3682b834fbe99be9a91540fd3553777ed55f7f6",
+        "898cfdfc219ef4c75ad96cecc5e8cd6349d6522749b89567d6aff19dd8ba1fb7",
+        "a45eb37bcaf848afbcd53551d9b20d10e1554509e2763a44cda468f9634f748d",
+        "d0088c31c57d4396ce51506ec5b20bd8c3fe6fd415832fbcc38953196dbcb522",
+        "d0088c31c57d4396ce51506ec5b20bd8c3fe6fd415832fbcc38953196dbcb522",
+    ],
+    "pair_plan_triage": ["8da0d463c0b02c1b07aa50375b64d06957d8635e8c7a6ef0849057ed0286aa56"],
+    "pair_impl_strict": ["2993d8d0bfcaa031a1614293130a9ffa85e27355e2b21e55464409d8b0a3e672"],
+    "expert_plan_triage": ["c44710eb87debef69f6e750daaad9131176dc961e949864eeb32367a99dd3dc4"],
+    "expert_impl_strict": ["426efbc376e41c0e73e0f3c2085c4a34b272bed186336e50dd76dfa911d7e8bb"],
+    "checks_plan_triage_claude": ["0c2ea10d10d1cd0922eeca2a5fa62f020114ee361e7f14e8d5bb47a18dbe447c"],
+    "checks_plan_triage_neutral": ["379d32b78e88317e9c40ff50eb2a6b8ba502998e731ed38e9e333dd7630808bd"],
+    "checks_impl_strict": ["d5a3d4fbb6de14e07a85debd0c446a2417f46d1a26f7335afcc3f4ce210fce9f"],
+    "executor_implement_strict": ["6bb3951a2eeab77cbec568aec21fa6ebe3d0697c11d9f8b391efd1614e93f91d"],
+    "executor_revise_impl_strict": ["8b1454c13f64badfd506009203471eddde123d4ebb64b0d0dca026d67b9d0c4e"],
+    "executor_revise_plan_triage": ["5f222978c216a3bbfbf82522414b5f7b59a455f3a4f9999e10dfa9a495d0e640"],
+}
+
+# Снято на ЧИСТОМ HEAD ДО правок политик (cfg без `review` и `review: legacy` дают те же байты): правки блоков strict/triage
+# legacy-путь исполнителя тронуть не должны. Эти записи не пересчитывать при правках текстов политик.
+GOLDEN_EXECUTOR_LEGACY: dict[str, list[str]] = {
+    "executor_implement": ["a60eeb0ee07b554c7483aaf0bc70750a1239887a4970d74455d2b8bc5a299380"],
+    "executor_revise_impl": ["3a6e3560551ea09fe7416908ad4b4983650bc0eb25120fc237dd3f333eed9b5f"],
+    "executor_revise_plan": ["e42f1cf1b93a64ac4b57f5c02c305852e4bb323ea38a9d76fda70d6fce8107fc"],
+}
+
+
+def test_explicit_legacy_review_gives_the_same_bytes_as_the_snapshot(tmp_path: Path):
+    """Явный `review: legacy/legacy` (то, что ставит пользователь, отключая политики) = cfg без ключа: те же 18 сценария, те же хэши."""
+    got = collect(tmp_path, LEGACY_REVIEW)
+    assert set(got) == set(GOLDEN)
+    for name in got:
+        assert got[name] == GOLDEN[name], f"legacy-вариант сценария {name} отличается от прежних байт"
+
+
+def test_legacy_executor_prompts_are_untouched_by_the_policy_edits(tmp_path: Path):
+    for i, over in enumerate(({}, {"review": None}, {"review": LEGACY_REVIEW})):
+        sub = tmp_path / f"case{i}"
+        sub.mkdir()
+        assert collect_executor_legacy(sub, over) == GOLDEN_EXECUTOR_LEGACY, over
+
+
+def test_policy_prompts_match_the_snapshot(tmp_path: Path):
+    got = collect_policy(tmp_path)
+    assert set(got) == set(GOLDEN_POLICY), sorted(set(got) ^ set(GOLDEN_POLICY))
+    for name in got:
+        assert got[name] == GOLDEN_POLICY[name], f"промпты политик (сценарий {name}) изменились"
+
+
+def test_scenario_sets_extend_the_previous_one_without_overlap():
+    """Набор имён после расширения = прежний (legacy) ∪ policy ∪ legacy-исполнитель; прежние 18 имени не тронуты."""
+    assert set(GOLDEN) == PRIOR_SCENARIOS and len(PRIOR_SCENARIOS) == 18
+    names = [set(GOLDEN), set(GOLDEN_POLICY), set(GOLDEN_EXECUTOR_LEGACY)]
+    assert not (names[0] & names[1]) and not (names[0] & names[2]) and not (names[1] & names[2])
+    assert all(n.endswith(("_triage", "_strict")) or n.startswith("checks_") for n in GOLDEN_POLICY)
+
+
+def test_policy_items_reach_only_the_chairman_and_the_single_reviewer(tmp_path: Path):
+    """Из ВСЕХ вызовов модели сценария (R1–R3 участников, председатель, проверяющий pair) новые пункты — только в одном: у председателя / проверяющего."""
+    cases = (("duo_impl", ["alpha", "beta"], "impl", COVERAGE_ANCHOR), ("duo_plan", ["alpha", "beta"], "plan", SCOPE_ANCHOR),
+             ("pair_impl", ["alpha"], "impl", COVERAGE_ANCHOR), ("pair_plan", ["alpha"], "plan", SCOPE_ANCHOR))
+    for name, members, phase, anchor in cases:
+        sub = tmp_path / name
+        sub.mkdir()
+        transport = ScriptedTransport([ACCEPT_REPORT] if len(members) == 1 else None)
+        r, repo, td = _reviewer(sub, transport, cfg_over={"review": POLICY_REVIEW})
+        _review(r, repo, td, members, phase, "pipeline/demo/impl_report_v1.md" if phase == "impl" else "pipeline/demo/plan_v1.md")
+        carrying = [c for c in transport.calls if anchor in c]
+        assert len(carrying) == 1, (name, len(transport.calls), len(carrying))
+        assert "Политика приёмки" in carrying[0]
+        other = SCOPE_ANCHOR if anchor == COVERAGE_ANCHOR else COVERAGE_ANCHOR
+        assert not any(other in c or COVERAGE_EXEC_ANCHOR in c for c in transport.calls)
+
+
+def test_template_rev_is_bumped_together_with_the_policy_snapshot():
+    """Хэши GOLDEN_POLICY сняты при версии шаблонов GOLDEN_TEMPLATE_REV: меняешь тексты политик — бампай обе версии (иначе раунды
+    дуэта, оплаченные по старому тексту, подхватятся после `--resume`)."""
+    assert duo.PROMPT_TEMPLATE_REV == GOLDEN_TEMPLATE_REV

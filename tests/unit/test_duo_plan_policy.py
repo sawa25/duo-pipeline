@@ -9,12 +9,17 @@
   * review.plan_policy="triage" — блок политики только у председателя фазы plan
     (impl/custom не затронуты), пояснение STANCE у R1 согласовано с триажем;
   * ответ-заглушка ревьюера (ExitPlanMode / пусто) — ровно один ретрай с
-    уточнением, первая попытка сохраняется, стоимость суммируется.
+    уточнением, первая попытка сохраняется, стоимость суммируется;
+  * пункты политик «покрытие изменённого поведения тестами» (impl, п.7 + блок отчёта исполнителя) и «не расширяй ТЗ»
+    (plan, п.9; правило о заглушке стало п.10): есть ТОЛЬКО при strict/triage и только в своей фазе, у председателя
+    дуэта, единственного проверяющего pair и исполнителя; при legacy/без ключа/`review: None` — ни в одном промпте;
+    нумерация блоков сквозная, нейтральный блок отличается от обычного лишь формулировкой правила о заглушке.
 """
 
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
 from pathlib import Path
 
@@ -331,3 +336,151 @@ def test_default_config_enables_v2_personas_and_policies_and_merges(tmp_path: Pa
     assert merged["review"]["context"] == "legacy" and merged["review"]["pack_max_chars"] == 60000
     assert merged["duo"]["members_plan"] == ["socrates", "feynman"]
     assert merged["duo"]["members_impl"] == ["torvalds2", "meadows2"]
+
+
+# --- пункты политик: покрытие изменённого поведения тестами (impl) и «не расширяй ТЗ» (plan) ----------------------------
+# Якоря — фразы НОВЫХ пунктов; в прежних текстах политик (strict v1 / triage v1) их нет.
+
+COVERAGE_CHAIR_ANCHOR = "не доказательство покрытия"                    # п.7 IMPL_POLICY_CHAIRMAN_BLOCK
+COVERAGE_EXEC_ANCHOR = "отдельным блоком покрытие"                      # конец IMPL_POLICY_EXECUTOR_REPORT
+SCOPE_ANCHOR = "Не расширяй ТЗ"                                         # п.9 PLAN_POLICY_CHAIRMAN_BLOCK
+PLAN_ART = "pipeline/demo/plan_v1.md"
+IMPL_ART = "pipeline/demo/impl_report_v1.md"
+
+
+def _item_numbers(block: str) -> list[int]:
+    return [int(n) for n in re.findall(r"^(\d+)\. ", block, re.M)]
+
+
+def _item(block: str, n: int) -> str:
+    return next(ln for ln in block.splitlines() if ln.startswith(f"{n}. "))
+
+
+def _pair_prompt(reviewer, cfg: dict, phase: str) -> str:
+    return reviewer._build_single_prompt(member=duo.load_member(cfg, "alpha"),
+                                         artifact_rel=PLAN_ART if phase == "plan" else IMPL_ART,
+                                         phase=phase, task_text="задача")
+
+
+def test_impl_chairman_block_has_the_coverage_item_and_consecutive_numbering():
+    block = duo.IMPL_POLICY_CHAIRMAN_BLOCK
+    assert _item_numbers(block) == [1, 2, 3, 4, 5, 6, 7]
+    assert _item(block, 7).startswith("7. Зелёные тесты и сборка — не доказательство покрытия изменений.")
+    assert "минимальный регрессионный тест (что проверяет, какой вход, какое ожидание)" in block
+    assert "не меняя сам код и не расширяя задачу" in block
+
+
+def test_executor_report_block_asks_for_a_coverage_section_without_extra_tests():
+    text = duo.IMPL_POLICY_EXECUTOR_REPORT
+    assert COVERAGE_EXEC_ANCHOR in text and "«нет покрытия»" in text
+    assert text.endswith("Не добавляй тесты сверх минимально необходимого и не пиши тесты вместо правки кода.\n")
+    assert "по именам функций, методов и тестов" in text                     # прежнее содержимое на месте
+
+
+def test_plan_block_has_the_scope_rule_and_the_stub_rule_moved_to_item_10():
+    block = duo.PLAN_POLICY_CHAIRMAN_BLOCK
+    assert _item_numbers(block) == list(range(1, 11))
+    assert _item(block, 9).startswith("9. Не расширяй ТЗ: замечание не блокирует работу")
+    assert "Новый блокер по сравнению с предыдущим ревью обязан назвать" in _item(block, 9)
+    assert _item(block, 10).startswith("10. Если ответ участника — заглушка") and "ExitPlanMode" in _item(block, 10)
+
+
+def test_neutral_plan_block_differs_only_in_the_stub_rule():
+    claude, neutral = duo.PLAN_POLICY_CHAIRMAN_BLOCK, duo.PLAN_POLICY_CHAIRMAN_BLOCK_NEUTRAL
+    assert _item_numbers(neutral) == list(range(1, 11))
+    assert _item(neutral, 9) == _item(claude, 9)                             # п.9 без словаря claude: подмена его не касается
+    assert [_item(neutral, n) for n in range(1, 10)] == [_item(claude, n) for n in range(1, 10)]
+    assert "ExitPlanMode" not in neutral and "/plans/" not in neutral
+    assert _item(neutral, 10).startswith("10. Если ответ участника — заглушка") and "служебный ответ" in _item(neutral, 10)
+    assert duo.PLAN_RULE_STUB_CLAUDE in claude and duo.PLAN_RULE_STUB_NEUTRAL in neutral
+
+
+def test_strict_adds_the_coverage_item_only_for_impl_chairman_pair_reviewer_and_executor(tmp_path: Path):
+    reviewer, _, cfg, _ = _reviewer(tmp_path, review={"impl_policy": "strict"})
+    assert COVERAGE_CHAIR_ANCHOR in _chairman_prompt(reviewer, cfg, "impl")
+    assert COVERAGE_CHAIR_ANCHOR in _pair_prompt(reviewer, cfg, "impl")
+    for phase in ("plan", "custom"):                                         # другие фазы — без п.7
+        assert COVERAGE_CHAIR_ANCHOR not in _chairman_prompt(reviewer, cfg, phase)
+    assert COVERAGE_CHAIR_ANCHOR not in _pair_prompt(reviewer, cfg, "plan")
+    p_impl, p_rev = _executor_impl_prompts(tmp_path, review={"impl_policy": "strict"})
+    assert COVERAGE_EXEC_ANCHOR in p_impl and COVERAGE_EXEC_ANCHOR in p_rev
+    assert p_impl.index(COVERAGE_EXEC_ANCHOR) < p_impl.index("Внеси правки кода")
+    assert p_rev.index("класс дефекта") < p_rev.index(COVERAGE_EXEC_ANCHOR) < p_rev.index("Доработай имплементацию")
+    assert COVERAGE_EXEC_ANCHOR not in _executor_prompt(tmp_path, review={"impl_policy": "strict"})    # revise_plan
+
+
+def test_triage_adds_the_scope_rule_only_for_plan_chairman_and_pair_reviewer(tmp_path: Path):
+    reviewer, _, cfg, _ = _reviewer(tmp_path, review={"plan_policy": "triage"})
+    assert SCOPE_ANCHOR in _chairman_prompt(reviewer, cfg, "plan") and SCOPE_ANCHOR in _pair_prompt(reviewer, cfg, "plan")
+    for phase in ("impl", "custom"):
+        assert SCOPE_ANCHOR not in _chairman_prompt(reviewer, cfg, phase)
+    assert SCOPE_ANCHOR not in _pair_prompt(reviewer, cfg, "impl")
+    assert COVERAGE_CHAIR_ANCHOR not in _chairman_prompt(reviewer, cfg, "impl")        # triage impl-политику не включает
+
+
+NO_POLICY_CASES = [
+    {}, {"review": None}, {"review": {}}, {"review": {"plan_policy": "legacy", "impl_policy": "legacy"}},
+]
+
+
+def test_without_policies_no_prompt_has_new_items(tmp_path: Path):
+    """Охват: сырой cfg (как у дуэт-тестов, без `load_config`) — председатель, проверяющий pair, R1 участника, исполнитель
+    (implement/revise_impl/revise_plan); путь через `load_config` — в test_user_legacy_config_*."""
+    for over in NO_POLICY_CASES:
+        reviewer, _, cfg, _ = _reviewer(tmp_path, **over)
+        for phase in ("plan", "impl"):
+            for prompt in (_chairman_prompt(reviewer, cfg, phase), _pair_prompt(reviewer, cfg, phase),
+                           _r1_prompt(tmp_path, phase, **over)):
+                assert COVERAGE_CHAIR_ANCHOR not in prompt and SCOPE_ANCHOR not in prompt, over
+        for prompt in (*_executor_impl_prompts(tmp_path, **over), _executor_prompt(tmp_path, **over)):
+            assert COVERAGE_EXEC_ANCHOR not in prompt and COVERAGE_CHAIR_ANCHOR not in prompt, over
+
+
+def test_each_policy_switches_only_its_own_new_item(tmp_path: Path):
+    """impl strict при plan legacy не приносит п.9 плана; plan triage при impl legacy не приносит п.7 impl — перекрёстных утечек нет."""
+    reviewer, _, cfg, _ = _reviewer(tmp_path, review={"plan_policy": "legacy", "impl_policy": "strict"})
+    assert SCOPE_ANCHOR not in _chairman_prompt(reviewer, cfg, "plan") and SCOPE_ANCHOR not in _pair_prompt(reviewer, cfg, "plan")
+    assert COVERAGE_CHAIR_ANCHOR in _chairman_prompt(reviewer, cfg, "impl")
+    reviewer, _, cfg, _ = _reviewer(tmp_path, review={"plan_policy": "triage", "impl_policy": "legacy"})
+    assert COVERAGE_CHAIR_ANCHOR not in _chairman_prompt(reviewer, cfg, "impl")
+    assert COVERAGE_CHAIR_ANCHOR not in _pair_prompt(reviewer, cfg, "impl")
+    assert SCOPE_ANCHOR in _chairman_prompt(reviewer, cfg, "plan")
+
+
+def test_participant_rounds_never_carry_the_new_items(tmp_path: Path):
+    """R1–R3 участников дуэта берут пояснение STANCE, а не блоки политик: новые пункты только у председателя/единственного проверяющего."""
+    both = {"review": {"plan_policy": "triage", "impl_policy": "strict"}}
+    for phase in ("plan", "impl"):
+        r1 = _r1_prompt(tmp_path, phase, **both)
+        assert COVERAGE_CHAIR_ANCHOR not in r1 and SCOPE_ANCHOR not in r1 and "Политика приёмки" not in r1
+    reviewer, t, cfg, _ = _reviewer(tmp_path, **both)
+    member = duo.load_member(cfg, "alpha")
+    reviewer._round2(member, "мой R1", "beta", "чужой R1")
+    reviewer._round3(member, "мой R2")
+    assert all(COVERAGE_CHAIR_ANCHOR not in c and SCOPE_ANCHOR not in c for c in t.calls)
+
+
+def _user_config(tmp_path: Path, body: dict) -> Path:
+    import json
+
+    f = tmp_path / "user_cfg.json"
+    f.write_text(json.dumps(body), encoding="utf-8")
+    return f
+
+
+def test_user_legacy_config_switches_the_new_items_off_and_default_config_keeps_them_on(tmp_path: Path):
+    """Реальный путь: `load_config` (дефолты config.json = triage/strict) → пользовательский `legacy` отключает ВСЕ пункты политик
+    (аварийный выключатель серии, а не откат к прежним версиям политик); старый конфиг с ключом `repo` и без `review` грузится с дефолтами."""
+    default = duo.load_config(None)["review"]
+    on, _, cfg_on, _ = _reviewer(tmp_path, review=default)
+    assert COVERAGE_CHAIR_ANCHOR in _chairman_prompt(on, cfg_on, "impl") and SCOPE_ANCHOR in _chairman_prompt(on, cfg_on, "plan")
+    legacy = duo.load_config(_user_config(tmp_path, {"review": {"plan_policy": "legacy", "impl_policy": "legacy"}}))["review"]
+    assert legacy["plan_policy"] == "legacy" and legacy["impl_policy"] == "legacy" and legacy["pack_max_chars"] == 60000
+    off, _, cfg_off, _ = _reviewer(tmp_path, review=legacy)
+    for phase in ("plan", "impl"):
+        for prompt in (_chairman_prompt(off, cfg_off, phase), _pair_prompt(off, cfg_off, phase)):
+            assert COVERAGE_CHAIR_ANCHOR not in prompt and SCOPE_ANCHOR not in prompt and "Политика приёмки" not in prompt
+    for prompt in (*_executor_impl_prompts(tmp_path, review=legacy), _executor_prompt(tmp_path, review=legacy)):
+        assert COVERAGE_EXEC_ANCHOR not in prompt and "Правила правки плана" not in prompt
+    old = duo.load_config(_user_config(tmp_path, {"repo": str(tmp_path)}))
+    assert old["repo"] == str(tmp_path) and old["review"]["plan_policy"] == "triage" and old["review"]["impl_policy"] == "strict"

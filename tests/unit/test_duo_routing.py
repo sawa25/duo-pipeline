@@ -625,7 +625,7 @@ def test_agy_not_routed_target_argv_regression(tmp_path, monkeypatch):
 def test_neutral_constants_replace_exact_claude_strings():
     assert duo.OVERSEER_TOOLS_CLAUDE in duo.OVERSEER_RULES and "Read/Grep/Glob" in duo.OVERSEER_RULES
     assert "Read/Grep/Glob" not in duo.OVERSEER_RULES_NEUTRAL and duo.OVERSEER_RULES_NEUTRAL != duo.OVERSEER_RULES
-    assert duo.PLAN_RULE9_CLAUDE in duo.PLAN_POLICY_CHAIRMAN_BLOCK
+    assert duo.PLAN_RULE_STUB_CLAUDE in duo.PLAN_POLICY_CHAIRMAN_BLOCK and duo.PLAN_RULE_STUB_CLAUDE.startswith("10. ")
     assert "ExitPlanMode" in duo.PLAN_POLICY_CHAIRMAN_BLOCK
     assert "ExitPlanMode" not in duo.PLAN_POLICY_CHAIRMAN_BLOCK_NEUTRAL
     assert duo.PLAN_POLICY_CHAIRMAN_BLOCK_NEUTRAL != duo.PLAN_POLICY_CHAIRMAN_BLOCK
