@@ -251,13 +251,21 @@ DEFAULTS = {
     # {"driver": "claude", "claude_config_dir"?, "claude_bin"?} | {"driver": "agy", "command"?}. Встроенные
     # профили `claude` и `agy` существуют всегда — их параметры берутся из claude_config_dir/claude_bin/expert.agy
     "profiles": {},
-    # третий харнесс — Codex CLI (codex_transport.py, «волна 0»: офлайн-адаптер; к сериям НЕ допущен — routing.PLAN_DRIVERS).
+    # третий харнесс — Codex CLI (codex_transport.py): проверяющий (reviewer/chairman) в routed-сериях pair/duo, роль
+    # исполнителя не поддерживается (routing.PLAN_DRIVERS, REVIEWER_ONLY_DRIVERS).
     # command и reviewer_args — МАШИННЫЙ слой (обёртку конкретной машины задавай в ~/.config/duo-pipeline/config.json):
     # routed-серии берут их из снимка машинного слоя, проектный .duo/config.json на них не влияет. reviewer_args —
     # закрытый список (--ignore-user-config, --ignore-rules); модель, песочницу read-only, политику одобрений и формат
-    # вывода задаёт адаптер. prices — как expert.prices (USD за 1 млн токенов; match — фрагмент имени модели);
-    # таблица пуста намеренно (прайс не подтверждён): вызов считается по токенам, цена $0 и предупреждение в логе.
-    "codex": {"command": "codex", "reviewer_args": [], "idle_min_sec": 600, "prices": []},
+    # вывода задаёт адаптер. models_timeout_sec — срок `debug models` (каталог моделей: без вызова модели).
+    # prices — как expert.prices (USD за 1 млн токенов; match — фрагмент имени модели): публичный API-прайс Standard
+    # (≤272K входа на запрос) только тех моделей, для которых он опубликован; остальным цена $0 и предупреждение в логе.
+    "codex": {"command": "codex", "reviewer_args": [], "idle_min_sec": 600, "models_timeout_sec": 60,
+              "prices": [
+                  {"match": "gpt63astra", "in": 8.0, "out": 40.0, "cache_read": 0.4, "cache_write": 10.0},
+                  {"match": "gpt62sol", "in": 2.0, "out": 10.0, "cache_read": 0.1, "cache_write": 2.5},
+                  {"match": "gpt61terra", "in": 1.0, "out": 5.0, "cache_read": 0.05, "cache_write": 1.25},
+                  {"match": "gpt6luna", "in": 0.1, "out": 0.5, "cache_read": 0.01, "cache_write": 0.125},
+              ]},
     # параллельные серии (git.isolation=worktree): защита от пересечения зон записи
     "parallel": {
         "shared_ok": [],                # globs «горячих» файлов, пересечение по которым не блокирует
@@ -2414,6 +2422,9 @@ EXPERT_ACCESS_NOTES = {
               "мутирующие команды и запуск тестов недопустимы: ты проверяешь, а не исправляешь."),
     "none": "",
 }
+# codex-проверяющему к <access> добавляется: песочница `-s read-only` не ограничивает ЧТЕНИЕ вне репозитория (проба волны 1)
+CODEX_ACCESS_NOTE_SUFFIX = (" Читай только файлы репозитория (каталога запуска и вложенных): остальное на машине "
+                            "к проверке не относится; запись заблокирована песочницей.")
 # повтор после заглушки (пустой/служебный ответ) в режиме expert: у agy нет ExitPlanMode и plan-файлов claude
 EXPERT_STUB_RETRY_SUFFIX = (
     "\n\nПредыдущая попытка вернула пустой или служебный ответ вместо отчёта. Выведи полный отчёт ПРЯМО в "
@@ -3228,24 +3239,39 @@ class DuoReviewer:
             return bool(a) and a.get("driver") == "agy"
         return bool(self.__dict__.get("expert_mode"))
 
+    def _neutral_driven(self, persona: str = "") -> bool:
+        """Участник идёт на харнессе НЕ claude (нужны тексты без словаря claude CLI): routed — драйвер назначения agy или
+        codex; legacy — режим серии на agy (expert/gemini/pair2)."""
+        if self.__dict__.get("routing") is not None:
+            a = self._assignment(persona)
+            return bool(a) and a.get("driver") in ("agy", "codex")
+        return bool(self.__dict__.get("expert_mode"))
+
+    def _codex_driven(self, persona: str = "") -> bool:
+        """Участник routed-серии идёт на харнессе codex (legacy-режимов на codex нет)."""
+        if self.__dict__.get("routing") is not None:
+            a = self._assignment(persona)
+            return bool(a) and a.get("driver") == "codex"
+        return False
+
     def _neutral_vocab(self, persona: str = "") -> bool:
-        """Нужны ли тексты без словаря claude CLI (Read/Grep/Glob, ExitPlanMode): только участник routed-серии на agy;
-        legacy-серии (в т.ч. expert/gemini/pair2) сохраняют прежние байты промптов."""
-        return self.__dict__.get("routing") is not None and self._agy_driven(persona)
+        """Нужны ли тексты без словаря claude CLI (Read/Grep/Glob, ExitPlanMode): только участник routed-серии на agy или
+        codex; legacy-серии (в т.ч. expert/gemini/pair2) сохраняют прежние байты промптов."""
+        return self.__dict__.get("routing") is not None and self._neutral_driven(persona)
 
     def _overseer_rules(self, persona: str = "") -> str:
         return OVERSEER_RULES_NEUTRAL if self._neutral_vocab(persona) else OVERSEER_RULES
 
     def _stub_retry_suffix(self, persona: str = "") -> str:
-        """Приписка к повтору после заглушки: у claude — про ExitPlanMode/plan-файл, у agy (expert/gemini/pair2 либо
-        участник routed-серии на agy) — нейтральная."""
-        return EXPERT_STUB_RETRY_SUFFIX if self._agy_driven(persona) else REVIEWER_STUB_RETRY_SUFFIX
+        """Приписка к повтору после заглушки: у claude — про ExitPlanMode/plan-файл, у участника на другом харнессе (agy:
+        expert/gemini/pair2 либо routed; codex: routed) — нейтральная."""
+        return EXPERT_STUB_RETRY_SUFFIX if self._neutral_driven(persona) else REVIEWER_STUB_RETRY_SUFFIX
 
     def _limit_fix_hint(self, persona: str = "") -> str:
         """Что править, если ответ не умещается в лимит вывода и после понижения effort."""
         a = self._assignment(persona)
         if a is not None:
-            if a.get("driver") == "agy":
+            if a.get("driver") in ("agy", "codex"):
                 return (f"Понизь effort цели {a.get('target')!r} в routing.targets (или сократи контекст-пак), затем "
                         f"`run --resume --rebuild-routing`")
             return (f"Понизь effort цели {a.get('target')!r} в routing.targets либо подними "
@@ -3993,11 +4019,13 @@ VERDICT: REVISE"""
 {self._checks_blocks(phase, artifact_rel, member.get('name', ''))}
 {self._report_rules(single=True)}"""
 
-    def _reviewer_access(self, section: str = "") -> str:
-        """Политика доступа проверяющего agy: routed — из плана прогона (закреплена при старте серии), legacy — из секции
-        режима (`<режим>.agy.reviewer_access`)."""
+    def _reviewer_access(self, section: str = "", persona: str = "") -> str:
+        """Политика доступа проверяющего agy/codex: routed — из плана прогона (закреплена при старте серии; у codex —
+        `access.codex_reviewer`), legacy — из секции режима (`<режим>.agy.reviewer_access`)."""
         plan = self.__dict__.get("routing")
         if isinstance(plan, dict):
+            if self._codex_driven(persona):
+                return str((plan.get("access") or {}).get("codex_reviewer") or "shell")
             return str((plan.get("access") or {}).get("agy_reviewer") or "files")
         return str(expert_cfg(self.cfg, section or self._agy_mode() or "expert")["agy"].get("reviewer_access") or "files")
 
@@ -4032,7 +4060,9 @@ VERDICT: REVISE"""
                           f"можно.\n\n{pack}\n</context_pack>\n\n")
         method = member["plan"] if phase == "plan" else member["impl"]
         task_block = task_for_prompt(task_text, path_hint=str(self.task_dir / "task.md"))
-        access = EXPERT_ACCESS_NOTES.get(self._reviewer_access(section), "")
+        access = EXPERT_ACCESS_NOTES.get(self._reviewer_access(section, member.get("name", "")), "")
+        if access and self._codex_driven(member.get("name", "")):
+            access += CODEX_ACCESS_NOTE_SUFFIX
         access_block = f"<access>\n{access}\n</access>\n\n" if access else ""
         if gemini:
             return self._build_gemini_prompt(
@@ -4498,7 +4528,7 @@ VERDICT: REVISE"""
                                f"с напоминанием об инструментах")
             self._save_tr(f"{tag}_empty{empty_retries}", prompt_used, report, 0.0)
             self._reset_tool_stats()
-            suffix = (EXPERT_EMPTY_REVIEW_RETRY_SUFFIX if self._agy_driven(member["name"])
+            suffix = (EXPERT_EMPTY_REVIEW_RETRY_SUFFIX if self._neutral_driven(member["name"])
                       else EMPTY_REVIEW_RETRY_SUFFIX)
             report, cost2, prompt_used = self._chairman_with_retry(
                 prompt + suffix.format(reason=reason), tag=tag, who="проверяющий",
@@ -5562,6 +5592,19 @@ class Pipeline:
             perms = getattr(pool.driver(prof), "permission_summary", None)
             for ln in (perms(self.cfg.get("repo")) if callable(perms) else []):
                 log(self.task_dir, f"МАРШРУТ: права agy ({prof}) — {ln}")
+        for key, a in plan["assignments"].items():
+            if a["driver"] != "codex":
+                continue
+            res = a["resolved"]
+            prices = pool.cfg_for(a["profile"]).get("codex", {}).get("prices")
+            if routing._agy_transport(core).price_for(prices if isinstance(prices, list) else [], res["model"], "") is None:
+                log(self.task_dir, f"ВНИМАНИЕ: для {res['model']} ({key}) нет строки цен в codex.prices — расход будет "
+                                   f"оценён в $0, лимит бюджета его не увидит (добавь строку с match, входящим в имя "
+                                   f"модели)")
+        for prof in dict.fromkeys(a["profile"] for a in plan["assignments"].values() if a["driver"] == "codex"):
+            perms = getattr(pool.driver(prof), "permission_summary", None)
+            for ln in (perms(self.cfg.get("repo")) if callable(perms) else []):
+                log(self.task_dir, f"МАРШРУТ: права codex ({prof}) — {ln}")
 
     def _audit_executor(self, st: dict) -> dict | None:
         """Откуда `duo audit` читает журналы исполнителя routed-серии: драйвер и каталоги профиля исполнителя из плана

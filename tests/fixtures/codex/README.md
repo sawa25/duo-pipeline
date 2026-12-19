@@ -1,4 +1,4 @@
-# Фикстуры потока `codex exec --json` (волна 0)
+# Фикстуры потока `codex exec --json` (волны 0 и 1)
 
 Файлы `<имя>.stdout` / `<имя>.stderr` — вывод процесса: у реальных захватов полный (исключение — `cut_midline`, только префикс,
 полученный читателем; у `killed_between_events` процесс был убит), у производных — механический срез/склейка реального захвата
@@ -9,7 +9,8 @@
 
 Версия CLI, с которой сняты реальные захваты: `0.177.4`. Захваты **обезличены** механически: идентификаторы
 нитей заменены синтетическими (`00000000-0000-7000-8000-…`), тексты задач и ответов — нейтральными, пути,
-имена машин, обёрток и служб убраны. Структура, порядок событий, числа `usage` и коды выхода сохранены.
+имена пользователей и машин, обёрток и служб, даты и содержимое системных файлов убраны (в захватах волны 1 — заменой по
+таблице, сериализация событий байт-в-байт та же). Структура, порядок событий, числа `usage` и коды выхода сохранены.
 Поэтому фикстуры нельзя использовать для проверки конкретных значений текста ответа модели — только
 формата и порядка.
 
@@ -17,10 +18,32 @@
 
 | Происхождение | Что значит | Фикстуры |
 |---|---|---|
-| **real** | обезличенный реальный захват | `success`, `turn_failed_model`, `turn_failed_bad_effort`, `killed_between_events`, `cut_midline`, `flag_error`, `resume_success`, `resume_fourth_turn`, `resume_missing`, `resume_ephemeral_missing`, `tools_rejected`, `tools_rejected_fresh`, `approval_never_no_commands`, `wrapper_abort` |
+| **real** | обезличенный реальный захват | волна 0: `success`, `turn_failed_model`, `turn_failed_bad_effort`, `killed_between_events`, `cut_midline`, `flag_error`, `resume_success`, `resume_fourth_turn`, `resume_missing`, `resume_ephemeral_missing`, `tools_rejected`, `tools_rejected_fresh`, `approval_never_no_commands`, `wrapper_abort`; волна 1 (номера проб `В1-NN`, песочница рабочая): `tool_read_completed`, `chain_2_resume`, `chain_3_resume`, `chain_4_resume_high`, `chain_5_resume_other_cwd`, `write_denied_no_item`, `patch_rejected_no_item`, `commentary_after_command`, `plan_tool_no_todo`, `reads_variety`, `outside_read_and_ls`, `other_model_read`, `stdin_500k_ok`, `input_too_large` |
 | **derived** | механический срез/склейка реального захвата | `success_no_trailing_newline` (реальный успех без завершающего `\n`), `truncated_usage_line` (срез успеха внутри строки `turn.completed`) |
-| **synthetic** | сочинено по гипотезе, живьём НЕ получено | `synthetic_tool_completed` (успешный `command_execution`), `synthetic_wrapper_abort_second` (второй вариант аварийного вывода обёртки), `synthetic_wrapper_noise_stdout` (шум обёртки в stdout вперемешку с событиями) |
-| **не получено живьём** | нет реального захвата (в файлах фикстур — либо ничего, либо только синтетика, см. строку выше) | ошибки квоты/перегрузки (`429`), типы `item` кроме `agent_message`/`command_execution`/`error`, `item.updated` реального CLI, успешная команда в рабочей песочнице |
+| **synthetic** | сочинено по гипотезе, живьём НЕ получено | `synthetic_wrapper_abort_second` (второй вариант аварийного вывода обёртки), `synthetic_wrapper_noise_stdout` (шум обёртки в stdout вперемешку с событиями) |
+| **не получено живьём** | нет реального захвата (в файлах фикстур — либо ничего, либо только синтетика, см. строку выше) | ошибки квоты/перегрузки (`429`), типы `item` кроме `agent_message`/`command_execution`/`error` (в волне 1 `reasoning`/`todo_list` не пришли ни разу, хотя `reasoning_output_tokens` > 0), два `final_answer` в одном ходе, `item.updated` реального CLI, второй вариант аварийного вывода обёртки, шум обёртки в stdout |
+
+Успешная команда (`tool_read_completed` и др.) получена живьём в волне 1 и заменила синтетическую фикстуру волны 0.
+
+## Волна 1: что доказывает каждый захват
+
+| Фикстура | Проба | Что показывает |
+|---|---|---|
+| `tool_read_completed` | В1-01 | успешный `command_execution`: пара `item.started` (`in_progress`, `exit_code: null`) / `item.completed` (`completed`, `exit_code: 0`, вывод); первая точка цепочки `usage` нити |
+| `chain_2_resume`, `chain_3_resume`, `chain_4_resume_high`, `chain_5_resume_other_cwd` | В1-03, В1-04, В1-05, В1-11 | точки 2–5 накопительного `usage` ОДНОЙ нити через пять процессов; точка 5 — resume из другого каталога (нить та же, команда выполнена в новом); у точки 4 `reasoning_output_tokens` > 0 |
+| `write_denied_no_item` | В1-02 | запись отклонена ядром («Read-only file system»), `command_execution` в потоке НЕТ: поток занижает действия |
+| `patch_rejected_no_item` | В1-14 | `apply_patch` отклонён песочницей, item нет, причина — строка `ERROR` в stderr при коде 0 |
+| `commentary_after_command` | В1-06 | попытка получить два `final_answer`: получено commentary, команда, commentary и ОДИН финал |
+| `plan_tool_no_todo` | В1-07 | просьба вести список шагов: item `todo_list`/`reasoning` не пришли |
+| `reads_variety` | В1-08 | семь команд подряд: `completed`/0 и две завершившиеся с ошибкой (`failed`, коды 129 и 1); длинная справка `git` в `aggregated_output` усечена до первых двух строк (единственное усечение значения в потоках волны 1; в каталоге — см. ниже) |
+| `outside_read_and_ls` | В1-10 | чтение файла ВНЕ каталога запуска разрешено песочницей (имя пользователя, даты и содержимое системного файла заменены) |
+| `other_model_read` | В1-15 | вторая модель каталога: та же форма команды, без предшествующего commentary |
+| `stdin_500k_ok` | В1-12 | промпт 500 КБ по stdin принят (≈164 тыс. входных токенов) |
+| `input_too_large` | В1-13 | промпт 1,5 МБ: отказ ДО хода, в stdout только `thread.started`, причина `input_too_large` в stderr |
+
+`debug_models.json` — не поток `exec --json`, а вывод `codex debug models` (каталог моделей; модель не вызывается). Из реального
+вывода удалены только два крупных ключа каждой записи — `model_messages` и `base_instructions` (тексты инструкций моделей, ≈860 КБ);
+остальные ключи и порядок сохранены. В `MANIFEST.json` записи нет (файл не поток), набор файлов закреплён тестом отдельно.
 
 «Не получено живьём» и «нет тестового сценария» — разные вещи: часть неполученного (успешная команда, шум в stdout, второй
 вариант аварийного вывода) смоделирована синтетическими фикстурами, а `429`, `item.updated`, `file_change`, `reasoning` и другие

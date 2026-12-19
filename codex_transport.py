@@ -1,13 +1,14 @@
-"""Транспорт Codex CLI (`codex exec --json`) — «волна 0»: офлайн-адаптер третьего харнесса.
+"""Транспорт Codex CLI (`codex exec --json`): третий харнесс — проверяющий (reviewer/chairman) в сериях pair/duo.
 
 Что здесь есть: чистый декодер потока событий (`StreamDecoder`), накопительный учёт токенов нитей (`UsageBook`) и
 клиент `CodexClient` с тем же контрактом, что `ClaudeGlm`/`AgyClient`: `call(...) -> (text, session_id, cost)`,
 `reset_call_stats/take_call_stats/take_call_meta`, `usage_log`, классы ошибок `core.EnvironmentProblem` /
-`core.ClaudeTransportError`, продолжение сессии по `thread_id`. Фабрика зарегистрирована в
-`routing.DRIVER_FACTORIES["codex"]`, но к сериям codex НЕ допущен (`routing.PLAN_DRIVERS`): допуск — следующая волна
-после живых проб оператора. Роль исполнителя не поддерживается.
+`core.ClaudeTransportError`, продолжение сессии по `thread_id`, `list_models/resolve` (каталог моделей CLI без вызова
+модели). Фабрика зарегистрирована в `routing.DRIVER_FACTORIES["codex"]`; к сериям допущен проверяющим
+(`routing.PLAN_DRIVERS`, «волна 1»). Роль исполнителя не поддерживается — отказ по построению.
 
-Формат потока снят живыми пробами Codex CLI 0.177.4 (docs/CODEX-WAVE0-REPORT.md; фикстуры — tests/fixtures/codex):
+Формат потока снят живыми пробами Codex CLI 0.177.4 (docs/CODEX-WAVE0-REPORT.md, docs/CODEX-WAVE1-REPORT.md; фикстуры —
+tests/fixtures/codex):
   * события — целые JSONL-строки: `thread.started{thread_id}`, `turn.started`, `item.started|completed{item}`,
     `error{message}`, `turn.completed{usage}`, `turn.failed{error{message}}`; типы items — `agent_message{text,phase}`
     (phase = commentary | final_answer), `command_execution{command,aggregated_output,exit_code,status}`, `error`.
@@ -28,8 +29,13 @@
     строка длиннее `MAX_LINE_CHARS`, начинающаяся с `{`, — `protocol_error` (потерянное событие могло аннулировать финал),
     иная — шум (`bad_json`); `thread_id` — UUID в нижнем регистре (как во всех полученных `thread.started`), иное — `protocol_error`; `item.*` без объекта
     `item` — `protocol_error`; поток, закрытый без терминала при живом процессе, не ждёт `TERMINAL_WAIT_SEC`;
-  * отсутствие подтверждения чтения — не успешная проверка: `take_call_stats()["tool_uses"]` в волне 0 ВСЕГДА 0
-    (`INSPECTION_CONFIRMED=False`), а выполненные команды считаются отдельно в `take_call_meta()`.
+  * обращения к инструментам (guard пустого ревью): подтверждённым чтением считается ЗАВЕРШЁННАЯ УСПЕШНАЯ команда —
+    `command_execution` со `status == "completed"` и `exit_code == 0` (`INSPECTION_CONFIRMED=True`, волна 1); команда со
+    `status == "failed"` (в т.ч. код ≠ 0) инспекцией не считается. Поток НЕДОСЧИТЫВАЕТ действия модели (отклонённая песочницей
+    запись и `apply_patch` не дают item вовсе, операции «code mode» без `exec_command` невидимы), поэтому `tool_uses` — НИЖНЯЯ
+    оценка: ошибка в безопасную сторону (ACCEPT без видимого чтения не принимается), но возможны ложные остановки;
+  * размер ввода: CLI отклоняет `turn/start` длиннее `MAX_PROMPT_CHARS` символов ДО хода (rc 1, в stdout только
+    `thread.started`, причина — в stderr): адаптер отказывает раньше, не запуская процесс.
 
 Модуль — только stdlib; исключения и константы берёт у `core` (модуль duo_pipeline). Клиент принимает cfg как есть:
 происхождение машинных параметров (`codex.command`, `codex.reviewer_args`) гарантирует путь
@@ -58,9 +64,20 @@ from pathlib import Path
 
 import agy_transport as _agy
 
-# выполненные команды НЕ засчитываются как «ревьюер что-то читал» (guard пустого ревью): правило «какая команда есть
-# инспекция» требует живой пробы успешной команды (на проверяемой машине песочница codex команд не запускает)
-INSPECTION_CONFIRMED = False
+# завершённая успешная команда (status "completed", exit_code 0) засчитывается как «проверяющий что-то читал» (guard пустого
+# ревью, волна 1: форма успешной команды получена живыми пробами — tests/fixtures/codex/tool_read_success). Смысл команды не
+# разбирается: любая успешная команда = одно обращение к инструменту (как любой вызов инструмента у claude/agy). Сброшенный в
+# False флаг возвращает поведение волны 0: tool_uses всегда 0 (guard останавливает любой ACCEPT) — выключатель на случай,
+# если формат потока сменится
+INSPECTION_CONFIRMED = True
+# права проверяющего codex: чтение и shell-команды в `-s read-only` (запись и сеть блокирует песочница; чтение вне репозитория
+# она НЕ ограничивает — проба волны 1). Значение входит в план прогона (`access.codex_reviewer`) и в промпт (`EXPERT_ACCESS_NOTES`)
+REVIEWER_ACCESS = "shell"
+# верхняя граница ввода (символы строки промпта): CLI 0.177.4 отклоняет `turn/start` длиннее 1 048 576 символов
+# (`input_too_large`, rc 1, в stdout только `thread.started`) — проба 13 волны 1; адаптер не запускает процесс заведомо зря
+MAX_PROMPT_CHARS = 1_048_576
+# каталог моделей CLI (`debug models`: без вызова модели) — таймаут по умолчанию, секунд
+MODELS_TIMEOUT_SEC = 60
 # сколько ждать выхода процесса после терминального события, прежде чем убить дерево (ответ при этом принимается)
 TERMINAL_WAIT_SEC = 30
 # сколько ждать закрытия канала stdout после выхода процесса: читатель мог ещё не доставить хвост потока, а потомок,
@@ -110,7 +127,7 @@ RESUME_MISSING_RE = re.compile(r"no rollout found|thread/resume failed", re.IGNO
 ENV_ERROR_RE = re.compile(
     r"not supported when using|invalid_enum_value|invalid value[:\s]|not logged in|login required|authentication"
     r"|unauthorized|\b(?:status|http|code|error)\D{0,12}401\b|\b401\s+unauthorized|unexpected argument|Usage: codex|unknown model"
-    r"|model\b.{0,40}\bnot found",
+    r"|model\b.{0,40}\bnot found|input_too_large|Input exceeds the maximum length",
     re.IGNORECASE)
 # безвредные флаги, которые машинный слой вправе добавить проверяющему (оба принимает и `exec`, и `exec resume`);
 # остальное — `-m`, `-c`, `-s`, `-a`, `-C`, `--json`, `-o`, `--dangerously-*`, `--color` (resume его не знает) — запрещено
@@ -223,6 +240,8 @@ class StreamDecoder:
         self._types: dict[str, str] = {}            # id -> тип item, под которым id уже встречался (id не переиспользуется между типами)
         self.commands_completed = 0
         self.commands_failed = 0
+        self.commands_ok = 0                        # status "completed" И exit_code == 0: подтверждённое чтение (INSPECTION_CONFIRMED)
+        self.commands_before_turn = 0               # такие же команды ДО turn.started: чтением хода не считаются
         self.command_results: list[dict] = []       # {"status", "exit_code"} завершённых команд (первые DIAG_LIMIT)
         self.commands_dropped = 0                   # завершённых команд сверх DIAG_LIMIT (их результат не сохранён)
         self.writes = 0
@@ -435,8 +454,13 @@ class StreamDecoder:
                 self.commands_dropped += 1
             if status == "completed":
                 self.commands_completed += 1
-                if isinstance(code, int) and not isinstance(code, bool) and code != 0:
-                    self.commands_failed += 1
+                if isinstance(code, int) and not isinstance(code, bool):
+                    if code != 0:
+                        self.commands_failed += 1
+                    elif self.turn_started:
+                        self.commands_ok += 1      # код ОБЯЗАН быть целым нулём: отсутствующий/дробный/булев — не подтверждение
+                    else:
+                        self.commands_before_turn += 1   # команда ДО turn.started — не чтение проверяемого хода (как и сообщение до хода)
             else:
                 self.commands_failed += 1
                 if len(self.tool_errors) < DIAG_LIMIT:
@@ -573,6 +597,45 @@ def _kill_tree(proc) -> None:
             pass
 
 
+def _norm(s) -> str:
+    """Сравнение имён моделей без регистра и разделителей (`GPT-6.3-Astra` == `gpt-6.3-astra`); буквы и цифры любого алфавита
+    сохраняются: лишняя нелатинская буква в имени цели — другое имя, а не «разделитель» (иначе опечатка молча закрепила бы чужую модель)."""
+    return "".join(ch for ch in str(s or "").casefold() if ch.isalnum())
+
+
+def parse_catalog(text: str) -> list[dict]:
+    """Вывод `codex debug models` (JSON `{"models": [...]}`; перед объектом допустим посторонний текст) → список
+    [{slug, display, default, levels, visibility}] только пригодных записей (slug по MODEL_RE; повтор slug — первая запись).
+    Негодный/пустой вывод — пустой список (решает вызывающий)."""
+    start = text.find("{")
+    if start < 0:
+        return []
+    try:
+        data, _end = json.JSONDecoder().raw_decode(text[start:])
+    except ValueError:
+        return []
+    raw = data.get("models") if isinstance(data, dict) else None
+    out: list[dict] = []
+    seen: set[str] = set()
+    for m in raw if isinstance(raw, list) else []:
+        slug = m.get("slug") if isinstance(m, dict) else None
+        if not isinstance(slug, str) or not MODEL_RE.fullmatch(slug) or slug in seen:
+            continue
+        seen.add(slug)
+        levels = []
+        for lv in m.get("supported_reasoning_levels") if isinstance(m.get("supported_reasoning_levels"), list) else []:
+            name = lv.get("effort") if isinstance(lv, dict) else lv
+            if isinstance(name, str) and EFFORT_RE.fullmatch(name) and name not in levels:
+                levels.append(name)
+        display = m.get("display_name")
+        default = m.get("default_reasoning_level")
+        vis = m.get("visibility")
+        out.append({"slug": slug, "display": display if isinstance(display, str) and display.strip() else slug,
+                    "default": default if isinstance(default, str) else "", "levels": levels,
+                    "visibility": vis if isinstance(vis, str) else ""})
+    return out
+
+
 def reviewer_args_problem(args) -> str | None:
     """None — список `codex.reviewer_args` допустим (закрытый список безвредных флагов); иначе причина."""
     if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
@@ -603,8 +666,8 @@ def _wait_exit(proc, out_q: queue.Queue, limit: float) -> int:
 
 
 class CodexClient:
-    """Транспорт codex (волна 0): см. docstring модуля. Потокобезопасен так же, как AgyClient: статистика и итог
-    вызова — в threading.local, база накопительного usage и множество нитей «в работе» — под замком."""
+    """Транспорт codex (проверяющий): см. docstring модуля. Потокобезопасен так же, как AgyClient: статистика и итог
+    вызова — в threading.local, база накопительного usage, кэш каталога моделей и множество нитей «в работе» — под замком."""
 
     def __init__(self, core, cfg: dict) -> None:
         self.core = core
@@ -620,6 +683,7 @@ class CodexClient:
         self._warned: set[str] = set()
         self._inflight: dict[str, tuple] = {}       # нить -> (токен вызова, поток-владелец): параллельный resume отвергается
         self._book = UsageBook()
+        self._models: list[dict] | None = None      # каталог моделей CLI: кэш на жизнь клиента (процесса предполёта)
 
     # --- статистика обращений к инструментам (guard пустого ревью) ---
 
@@ -627,8 +691,21 @@ class CodexClient:
         self._tls.stats = {"tool_uses": 0, "tools": {}}
 
     def take_call_stats(self) -> dict:
-        # INSPECTION_CONFIRMED=False: выполненные команды не считаются подтверждённым чтением (см. meta.commands_*)
-        return {"tool_uses": 0, "tools": {}}
+        """{tool_uses, tools}: накоплено с последнего `reset_call_stats` ПРИНЯТЫМИ вызовами (исход success) — завершённые
+        успешные команды (`INSPECTION_CONFIRMED`). Нижняя оценка: см. docstring модуля."""
+        s = getattr(self._tls, "stats", None) or {"tool_uses": 0, "tools": {}}
+        return {"tool_uses": int(s["tool_uses"]), "tools": dict(s["tools"])}
+
+    def _count_tools(self, n: int) -> None:
+        """Начислить `n` подтверждённых команд (принятый вызов). Выключенный `INSPECTION_CONFIRMED` не начисляет ничего."""
+        if not INSPECTION_CONFIRMED or n <= 0:
+            return
+        s = getattr(self._tls, "stats", None)
+        if s is None:
+            self.reset_call_stats()
+            s = self._tls.stats
+        s["tool_uses"] += n
+        s["tools"]["command_execution"] = s["tools"].get("command_execution", 0) + n
 
     def take_call_meta(self) -> dict:
         return dict(getattr(self._tls, "meta", None) or {})
@@ -679,10 +756,88 @@ class CodexClient:
         env["NO_COLOR"] = "1"
         return env
 
+    # --- каталог моделей и разрешение идентичности (без вызова модели) ---
+
+    def list_models(self) -> list[dict]:
+        """Каталог моделей CLI: `<command> debug models` (не вызов модели; без `--bundled` — свежий каталог аккаунта).
+        [{slug, display, default, levels, visibility}]. Кэшируется на жизнь клиента: гарантия обнаружения смены каталога —
+        на момент ПЕРВОГО обращения процесса (каждый `run --resume` — новый процесс). Сбой/пусто — EnvironmentProblem."""
+        with self._mx:
+            if self._models is not None:
+                return list(self._models)
+        core = self.core
+        bad = self._command_problem()
+        if bad:
+            raise core.EnvironmentProblem(bad)
+        cmd = self.argv0() + ["debug", "models"]
+        tmo = self._seconds("codex.models_timeout_sec", self.cx.get("models_timeout_sec")) or float(MODELS_TIMEOUT_SEC)
+        try:
+            p = subprocess.run(cmd, capture_output=True, timeout=tmo, env=self._env(), check=False, stdin=subprocess.DEVNULL)
+        except FileNotFoundError as e:
+            raise core.EnvironmentProblem(self.env_problem() or f"не удалось запустить `{cmd[0]}`: {e}") from e
+        except subprocess.TimeoutExpired as e:
+            raise core.EnvironmentProblem(f"`{' '.join(cmd)}` не ответил за {tmo:g} с") from e
+        except (OSError, ValueError) as e:
+            raise core.EnvironmentProblem(f"codex: не удалось запустить `{' '.join(cmd)}`: {e}") from e
+        out = p.stdout.decode("utf-8", "replace")
+        err = p.stderr.decode("utf-8", "replace")
+        models = parse_catalog(out)
+        if p.returncode != 0 or not models:
+            abort = next((ln for ln in err.splitlines() if ABORT_RE.match(ln)), "")
+            if abort:
+                raise core.EnvironmentProblem(f"обёртка codex отказала в запуске: {_clip(abort.strip(), 240)}")
+            tail = _clip((err or out).strip(), 200)
+            raise core.EnvironmentProblem(f"`{' '.join(cmd)}` не вернул каталог моделей (rc={p.returncode}): {tail}")
+        with self._mx:
+            self._models = models
+        return list(models)
+
+    def resolve(self, side: str, want: str = "", effort: str = "") -> dict:
+        """Модель проверяющего → {slug, display, level}. Исполнитель — отказ. Модель обязана быть в каталоге (slug либо
+        отображаемое имя без регистра и разделителей; скрытые модели допустимы). Уровень рассуждений ВСЕГДА закрепляется
+        явно: не задан — уровень модели по умолчанию (не `model_reasoning_effort` из пользовательского config.toml CLI);
+        задан, но модель его не поддерживает — отказ со списком поддерживаемых."""
+        core = self.core
+        if side == "executor":
+            raise core.EnvironmentProblem("codex: роль исполнителя не поддерживается (только проверяющий, read-only)")
+        name = str(want or "").strip()
+        if not name or len(name) > 100 or re.search(r"[\x00-\x1f\x7f]", name):            # имя из каталога может быть и отображаемым (с пробелом)
+            raise core.EnvironmentProblem(f"codex: модель {name!r} не задана или недопустима")
+        effort = str(effort or "").strip()
+        if effort and not EFFORT_RE.fullmatch(effort):
+            raise core.EnvironmentProblem(f"codex: уровень рассуждений {effort!r} недопустим")
+        models = self.list_models()
+        key = _norm(name)
+        entry = next((m for m in models if m["slug"] == name), None) \
+            or next((m for m in models if key and key in (_norm(m["slug"]), _norm(m["display"]))), None)
+        if entry is None:
+            avail = ", ".join(m["slug"] for m in models if m["visibility"] != "hide")
+            raise core.EnvironmentProblem(f"codex: модель {name!r} не найдена в `debug models`; доступны: {avail}")
+        levels = entry["levels"]
+        level = effort or entry["default"]
+        if not levels:                              # fail-closed: закрепляемый уровень без перечня поддерживаемых подтвердить нельзя
+            raise core.EnvironmentProblem(
+                f"codex: каталог не перечисляет уровни рассуждений модели {entry['slug']}: закрепляемый уровень подтвердить нельзя")
+        if level and level not in levels:
+            what = f"не поддерживает уровень {level!r}" if effort else \
+                f"имеет уровень по умолчанию {level!r}, которого нет среди поддерживаемых"
+            raise core.EnvironmentProblem(f"codex: модель {entry['slug']} {what} (поддерживаются: {', '.join(levels)})")
+        if level not in core.EFFORT_LEVELS:
+            what = f"уровень {level!r} не входит в допустимые" if effort else \
+                f"у модели нет допустимого уровня рассуждений по умолчанию ({level or '—'})"
+            raise core.EnvironmentProblem(
+                f"codex: {entry['slug']}: {what}; задай effort цели из списка: {', '.join(core.EFFORT_LEVELS)}")
+        return {"slug": entry["slug"], "display": entry["display"], "level": level}
+
+    def permission_summary(self, cwd=None) -> list[str]:
+        """Строки для журнала предполёта: что разрешает адаптер проверяющему (без отдельных настроек)."""
+        return ["проверяющий: чтение и shell-команды в `-s read-only` с `approval_policy=never` (запись и сеть блокирует "
+                "песочница); чтение вне репозитория песочницей НЕ ограничено — читать только репозиторий велит промпт"]
+
     def _precheck(self, side: str, model: str, effort: str, resume: str | None) -> None:
         core = self.core
         if side == "executor":
-            raise core.EnvironmentProblem("codex: роль исполнителя не поддерживается (волна 0: только проверяющий, read-only)")
+            raise core.EnvironmentProblem("codex: роль исполнителя не поддерживается (только проверяющий, read-only)")
         if not MODEL_RE.fullmatch(model or ""):
             raise core.EnvironmentProblem(
                 f"codex: модель {model!r} не задана или недопустима (молчаливый дефолт CLI не используется; "
@@ -744,6 +899,12 @@ class CodexClient:
         except UnicodeEncodeError as e:
             raise self.core.EnvironmentProblem(
                 f"codex: промпт не кодируется в UTF-8 (позиция {e.start}): передать задание без искажений нельзя") from e
+        if len(prompt) > MAX_PROMPT_CHARS:
+            # CLI отклонит такой ввод до хода (rc 1, в stdout только thread.started); повтор того же промпта бессмыслен —
+            # отказ детерминирован и до запуска процесса (сократи контекст-пак/задание)
+            raise self.core.EnvironmentProblem(
+                f"codex: промпт {len(prompt)} символов превышает предел ввода CLI ({MAX_PROMPT_CHARS}): сократи задание "
+                f"или контекст-пак (review.context)")
         self._precheck(side, model, effort, resume)
         if cwd is not None and not isinstance(cwd, (str, os.PathLike)):         # целое число `os.stat` принял бы за дескриптор файла; `0`/`[]` — не «не задан»
             raise self.core.EnvironmentProblem(f"codex: cwd должен быть путём, получено {type(cwd).__name__}")
@@ -1118,8 +1279,10 @@ class CodexClient:
             "noise_lines": dec.noise_lines, "bad_json": dec.bad_json, "unknown_events": dict(dec.unknown_events),
             "diagnostics": list(dec.diagnostics), "tool_errors": list(dec.tool_errors)[:5],
             "commands_completed": dec.commands_completed, "commands_failed": dec.commands_failed,
+            "commands_ok": dec.commands_ok,
             "commands": list(dec.command_results), "commands_dropped": dec.commands_dropped,
             "writes": dec.writes, "other_items": dict(dec.other_items), "message_before_turn": dec.message_before_turn,
+            "commands_before_turn": dec.commands_before_turn,
             "rc": rc, "rc_kind": kind, "killed_after_terminal": run["killed_after_terminal"],
             "killed_eof": run["killed_eof"], "pipe_held": run["pipe_held"], "stdin": run["stdin"], "call_id": call_id,
             "usage_src": usage_src, "cost_exact": exact, "cost_known": cost_known, "cost_usd": cost,
@@ -1215,4 +1378,5 @@ class CodexClient:
                 f"codex: промпт передан в stdin не полностью ({run['stdin_error'] or 'запись не завершена'}); ответ на "
                 f"неполное задание не принимается", session_id=sid, cost=cost)
         publish("result")
+        self._count_tools(dec.commands_ok)             # только ПРИНЯТЫЙ ответ: команды отброшенных попыток чтением не считаются
         return final["text"], sid, cost

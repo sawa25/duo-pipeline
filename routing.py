@@ -1,4 +1,5 @@
-"""Маршрутизация харнессов: разным участникам серии — разные модели из разных харнессов (claude CLI и agy).
+"""Маршрутизация харнессов: разным участникам серии — разные модели из разных харнессов (claude CLI, agy и codex; codex — только
+проверяющий).
 
 Модуль подключается лениво (только если у серии есть `state.run_plan` либо в конфиге включён `routing`) и получает
 `core` — модуль duo_pipeline — аргументом (как agy_transport): тесты грузят оркестратор через importlib.
@@ -43,10 +44,18 @@ LIMIT_VARS = {
     "claude_env_plan": ("CLAUDE_CODE_MAX_OUTPUT_TOKENS",),
     "claude_env_full": ("CLAUDE_STREAM_IDLE_TIMEOUT_MS", "CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS"),
 }
-PROFILE_KEYS = {"claude": ("driver", "claude_config_dir", "claude_bin"), "agy": ("driver", "command")}
-# драйверы, допущенные к сериям (планам прогона и профилям). Реестр DRIVER_FACTORIES шире: codex («волна 0» —
-# офлайн-адаптер) зарегистрирован, но к сериям не допущен до живых проб оператора
-PLAN_DRIVERS = ("claude", "agy")
+PROFILE_KEYS = {"claude": ("driver", "claude_config_dir", "claude_bin"), "agy": ("driver", "command"),
+                "codex": ("driver", "command")}
+# драйверы, допущенные к сериям (планам прогона и профилям). Реестр DRIVER_FACTORIES может быть шире; codex допущен
+# («волна 1») ТОЛЬКО проверяющим (reviewer/chairman): роль исполнителя codex — отказ на всех уровнях
+PLAN_DRIVERS = ("claude", "agy", "codex")
+# драйверы, которым нельзя назначить роль исполнителя (одна сессия на серию, правки репозитория — вне объёма адаптера)
+REVIEWER_ONLY_DRIVERS = ("codex",)
+# стили промпта проверяющего pair по драйверам (style≠persona допустим не всем): agy — все, codex — только нейтральные
+DRIVER_STYLES = {"agy": STYLES, "codex": ("persona", "expert")}
+# профили «по умолчанию»: доступны без описания в машинном слое, пока там нет профиля с тем же именем (ранее допустимый
+# именованный профиль `codex` с другим драйвером сохраняет прежний смысл — встроенный не перекрывает пользовательский)
+DEFAULT_PROFILES = {"codex": "codex"}
 # launch-ключи секции `codex`, которые routed-серии берут ТОЛЬКО из снимка машинного слоя (как expert.agy)
 CODEX_LAUNCH_KEYS = ("command", "reviewer_args")
 TARGET_KEYS = ("profile", "model", "effort", "style")
@@ -78,8 +87,8 @@ def _make_codex(core, pcfg: dict):
 
 
 # драйвер → фабрика (core, cfg профиля) -> транспорт с контрактом call()/reset_call_stats/take_call_stats/take_call_meta.
-# Новый харнесс — адаптер + фабрика здесь; тесты подменяют фабрики поддельными драйверами. codex зарегистрирован, но
-# к сериям не допущен (PLAN_DRIVERS)
+# Новый харнесс — адаптер + фабрика здесь; тесты подменяют фабрики поддельными драйверами. К сериям допущены драйверы
+# из PLAN_DRIVERS (codex — только проверяющим: REVIEWER_ONLY_DRIVERS)
 DRIVER_FACTORIES = {"claude": _make_claude, "agy": _make_agy, "codex": _make_codex}
 
 
@@ -113,11 +122,11 @@ def profiles_problems(core, cfg: dict) -> list[str]:
             continue
         driver = p.get("driver")
         if isinstance(driver, str) and driver in DRIVER_FACTORIES and driver not in PLAN_DRIVERS:
-            bad.append(f"profiles.{name}.driver: драйвер {driver} зарегистрирован, но к сериям не допущен "
-                       f"(волна 0: офлайн-адаптер); допустимы {'|'.join(PLAN_DRIVERS)}")
+            bad.append(f"profiles.{name}.driver: драйвер {driver} зарегистрирован, но к сериям не допущен; "
+                       f"допустимы {'|'.join(PLAN_DRIVERS)}")
             continue
         if not isinstance(driver, str) or driver not in PROFILE_KEYS:
-            bad.append(f"profiles.{name}.driver: ожидается claude|agy, получено {driver!r}")
+            bad.append(f"profiles.{name}.driver: ожидается {'|'.join(PROFILE_KEYS)}, получено {driver!r}")
             continue
         for k, v in p.items():
             if k not in PROFILE_KEYS[driver]:
@@ -132,11 +141,14 @@ def known_profiles(core, cfg: dict) -> dict[str, str]:
     """Имя профиля → драйвер (встроенные + корректные именованные профили машинного слоя)."""
     out = dict(BUILTIN_PROFILES)
     profiles = machine_layer(core, cfg).get("profiles")
-    if isinstance(profiles, dict):
-        for name, p in profiles.items():
-            if (name not in BUILTIN_PROFILES and isinstance(p, dict) and p.get("driver") in PROFILE_KEYS
-                    and all(k in PROFILE_KEYS[p["driver"]] for k in p)):
-                out[str(name)] = p["driver"]
+    profiles = profiles if isinstance(profiles, dict) else {}
+    for name, p in profiles.items():
+        if (name not in BUILTIN_PROFILES and isinstance(p, dict) and p.get("driver") in PROFILE_KEYS
+                and all(k in PROFILE_KEYS[p["driver"]] for k in p)):
+            out[str(name)] = p["driver"]
+    for name, drv in DEFAULT_PROFILES.items():
+        if name not in profiles:                # пользовательский профиль с тем же именем (даже некорректный) встроенный не подменяет
+            out[name] = drv
     return out
 
 
@@ -164,19 +176,23 @@ def scenario_personas(core, cfg: dict, scenario: str) -> list[str]:
 
 
 def _profile_params(core, cfg: dict, name: str) -> dict:
-    """Параметры профиля из снимка машинного слоя: {driver, claude_bin, claude_config_dir, agy}."""
+    """Параметры профиля из снимка машинного слоя: {driver, claude_bin, claude_config_dir, agy, codex_command}."""
     m = machine_layer(core, cfg)
     driver = profile_driver(core, cfg, name)
     named = {}
     if name not in BUILTIN_PROFILES:
-        named = m["profiles"][name]
+        profiles = m.get("profiles") if isinstance(m.get("profiles"), dict) else {}
+        named = profiles.get(name) or {}         # встроенный профиль «по умолчанию» (codex) в машинном слое не описан
     out = {"driver": driver, "claude_bin": m.get("claude_bin"), "claude_config_dir": m.get("claude_config_dir"),
-           "agy": copy.deepcopy(m.get("agy") or {})}
+           "agy": copy.deepcopy(m.get("agy") or {}), "codex_command": None}
     if driver == "claude":
         if named.get("claude_config_dir"):
             out["claude_config_dir"] = os.path.expandvars(os.path.expanduser(str(named["claude_config_dir"])))
         if named.get("claude_bin"):
             out["claude_bin"] = str(named["claude_bin"])
+    elif driver == "codex":
+        if named.get("command"):
+            out["codex_command"] = str(named["command"])
     elif named.get("command"):
         out["agy"]["command"] = str(named["command"])
     return out
@@ -227,8 +243,9 @@ def profile_cfg(core, cfg: dict, name: str) -> tuple[dict, list[str]]:
         notes.append("expert.agy из конфига проекта не действует для routed-серий (берётся из машинного слоя)")
     expert["agy"] = params["agy"]
     out["expert"] = expert
-    # секция codex: launch-ключи (command, reviewer_args) — из снимка машинного слоя (нет в снимке — умолчание адаптера) для
-    # ЛЮБОГО профиля (именованный профиль их не переопределяет), прочее (prices, idle_min_sec) — как в итоговом cfg
+    # секция codex: launch-ключи (command, reviewer_args) — из снимка машинного слоя (нет в снимке — умолчание адаптера); command
+    # именованного профиля с драйвером codex (машинный слой) переопределяет codex.command; прочее (prices, idle_min_sec,
+    # models_timeout_sec) — как в итоговом cfg
     codex = copy.deepcopy(out["codex"]) if isinstance(out.get("codex"), dict) else {}
     machine_codex = m.get("codex") if isinstance(m.get("codex"), dict) else {}
     if isinstance(cfg.get("codex"), dict) \
@@ -239,6 +256,8 @@ def profile_cfg(core, cfg: dict, name: str) -> tuple[dict, list[str]]:
             codex[key] = copy.deepcopy(machine_codex[key])
         else:
             codex.pop(key, None)
+    if params.get("codex_command"):
+        codex["command"] = params["codex_command"]
     out["codex"] = codex
     out["effort"] = {}
     for sec in ("gemini", "pair2"):                       # режимные переопределения agy к routed не относятся
@@ -318,8 +337,12 @@ def routing_problems(core, cfg: dict) -> list[str]:
             if style not in STYLES:
                 bad.append(f"{where}.style: допустимы {', '.join(STYLES)}, получено {style!r}")
                 ok = False
-            elif style != "persona" and ok and kinds.get(prof) != "agy":
-                bad.append(f"{where}.style={style}: стиль промпта допустим только для драйвера agy")
+            elif style != "persona" and ok and style not in DRIVER_STYLES.get(kinds.get(prof), ()):
+                if kinds.get(prof) in DRIVER_STYLES:
+                    bad.append(f"{where}.style={style}: для драйвера {kinds[prof]} допустимы стили "
+                               f"{'|'.join(DRIVER_STYLES[kinds[prof]])}")
+                else:
+                    bad.append(f"{where}.style={style}: стиль промпта допустим только для драйвера agy")
                 ok = False
             if ok:
                 tgt_ok[str(name)] = t
@@ -354,6 +377,11 @@ def routing_problems(core, cfg: dict) -> list[str]:
                 bad.append(f"{where}.roles.{role}: цель {tname!r} не описана в routing.targets")
             else:
                 used[f"roles.{role}"] = tname
+                tgt = targets.get(tname) if isinstance(targets, dict) else None
+                drv = kinds.get(tgt.get("profile")) if isinstance(tgt, dict) and isinstance(tgt.get("profile"), str) else None
+                if role == "executor" and drv in REVIEWER_ONLY_DRIVERS:
+                    bad.append(f"{where}.roles.executor: цель {tname!r} на драйвере {drv} — роль исполнителя для {drv} "
+                               f"не поддерживается (только проверяющий/председатель)")
         personas = block.get("personas", {})
         if not isinstance(personas, dict):
             bad.append(f"{where}.personas должен быть объектом {{персона: цель}}")
@@ -415,8 +443,9 @@ def build_plan(core, cfg: dict, scenario: str, *, executor_flag: str = "", now: 
     def make(key: str, tname: str, *, flag: str = "") -> dict:
         t = targets[tname]
         driver = kinds[t["profile"]]
-        style = t.get("style", "persona")
-        if not (key.startswith("reviewer:") and scenario == "pair" and driver == "agy"):
+        # codex-проверяющему pair без явного стиля — нейтральный `expert` (промпт по образцу agy-экспертов, без словаря claude CLI)
+        style = t.get("style") or ("expert" if driver == "codex" else "persona")
+        if not (key.startswith("reviewer:") and scenario == "pair" and driver in DRIVER_STYLES):
             style = "persona"                               # исполнитель/председатель/duo: промпт-стиль персоны
         model = flag or str(t["model"])
         requested = str(t.get("effort") or "")
@@ -437,6 +466,8 @@ def build_plan(core, cfg: dict, scenario: str, *, executor_flag: str = "", now: 
     if agy_review:
         level = str(machine_layer(core, cfg).get("agy", {}).get("reviewer_access") or "files")
         access["agy_reviewer"] = level if level in ACCESS_LEVELS else "files"
+    if any(a["driver"] == "codex" for k, a in asg.items() if k != "executor"):
+        access["codex_reviewer"] = _codex_transport(core).REVIEWER_ACCESS      # константа адаптера: не настраивается
     return {"version": PLAN_VERSION, "scenario": scenario, "created": now or datetime.now().isoformat(timespec="seconds"),
             "templates": {"prompt_rev": core.PROMPT_TEMPLATE_REV}, "access": access, "assignments": asg}
 
@@ -599,6 +630,7 @@ def validate_saved_plan(core, plan, state: dict) -> list[str]:
     if not revs:
         bad.append("нет ни одного назначения reviewer:<персона>")
     agy_review = False
+    codex_review = False
     for key, a in asg.items():
         key = str(key)
         if key not in ("executor", "chairman") and key not in revs:
@@ -619,25 +651,32 @@ def validate_saved_plan(core, plan, state: dict) -> list[str]:
         eff = a.get("effort", "")
         if not isinstance(eff, str) or eff not in ("", *core.EFFORT_LEVELS):
             bad.append(f"{key}.effort: недопустимое значение {eff!r}")
+        if key == "executor" and driver in REVIEWER_ONLY_DRIVERS:
+            bad.append(f"{key}.driver: роль исполнителя для {driver} не поддерживается (только проверяющий/председатель)")
+            continue
         style = a.get("style", "persona")
         if style not in STYLES:
             bad.append(f"{key}.style: недопустимое значение {style!r}")
-        elif style != "persona" and not (key.startswith("reviewer:") and driver == "agy" and sc == "pair"):
-            bad.append(f"{key}.style={style}: стиль допустим только у проверяющего agy в сценарии pair")
+        elif style != "persona" and not (key.startswith("reviewer:") and style in DRIVER_STYLES.get(driver, ())
+                                         and sc == "pair"):
+            bad.append(f"{key}.style={style}: стиль допустим только у проверяющего (agy; codex — persona|expert) в сценарии pair")
         res = a.get("resolved")
         if not isinstance(res, dict):
             bad.append(f"{key}.resolved: нет разрешённой идентичности модели")
             continue
         if not _non_empty_str(res.get("model")):
             bad.append(f"{key}.resolved.model: ожидается непустая строка")
-        if driver == "agy":
+        if driver in ("agy", "codex"):
             if key != "executor":
-                agy_review = True
+                agy_review = agy_review or driver == "agy"
+                codex_review = codex_review or driver == "codex"
             if not _non_empty_str(res.get("display")):
                 bad.append(f"{key}.resolved.display: ожидается непустая строка")
             level = res.get("level", "")
             if not isinstance(level, str) or level not in ("", *core.EFFORT_LEVELS):
                 bad.append(f"{key}.resolved.level: недопустимое значение {level!r}")
+            elif driver == "codex" and not level:
+                bad.append(f"{key}.resolved.level: у codex уровень рассуждений закрепляется всегда (effort передаётся явно)")
             elif level and eff != level:
                 bad.append(f"{key}: effort {eff!r} не согласован с уровнем slug {level!r}")
         else:
@@ -649,8 +688,11 @@ def validate_saved_plan(core, plan, state: dict) -> list[str]:
     access = plan.get("access")
     if not isinstance(access, dict):
         bad.append("access должен быть объектом")
-    elif agy_review and access.get("agy_reviewer") not in ACCESS_LEVELS:
-        bad.append(f"access.agy_reviewer: ожидается {'|'.join(ACCESS_LEVELS)}, получено {access.get('agy_reviewer')!r}")
+    else:
+        if agy_review and access.get("agy_reviewer") not in ACCESS_LEVELS:
+            bad.append(f"access.agy_reviewer: ожидается {'|'.join(ACCESS_LEVELS)}, получено {access.get('agy_reviewer')!r}")
+        if codex_review and access.get("codex_reviewer") not in ACCESS_LEVELS:
+            bad.append(f"access.codex_reviewer: ожидается {'|'.join(ACCESS_LEVELS)}, получено {access.get('codex_reviewer')!r}")
     tpl = plan.get("templates")
     if not isinstance(tpl, dict) or not _int_strict(tpl.get("prompt_rev")):
         bad.append("templates.prompt_rev должен быть целым числом")
@@ -675,8 +717,8 @@ def drift(core, cfg: dict, plan: dict, pool: DriverPool) -> list[dict]:
     """Расхождения сохранённого плана с текущим окружением: [{key, role, text}], role — executor|reviewers.
     Профиль исчез/сменил драйвер; claude — идентичность {model, mapped, explicit} не совпала (привязка алиаса
     изменилась/пропала, конфликт процессного ANTHROPIC_DEFAULT_*); agy — закреплённый slug пропал из `agy models` либо
-    сменил уровень (появление новых slug не дрейф); смена политики доступа; в сценарии появились персоны без
-    назначения."""
+    сменил уровень (появление новых slug не дрейф); codex — закреплённый slug пропал из `codex debug models` либо перестал
+    поддерживать закреплённый уровень; смена политики доступа; в сценарии появились персоны без назначения."""
     out: list[dict] = []
 
     def add(key: str, text: str) -> None:
@@ -706,6 +748,17 @@ def drift(core, cfg: dict, plan: dict, pool: DriverPool) -> list[dict]:
                              "explicit": saved.get("explicit")}:
                     add(key, f"модель алиаса {a['model']!r} изменилась: было {saved.get('model')!r}, "
                              f"стало {cur['model']!r}")
+            elif a["driver"] == "codex":
+                found = next((m for m in pool.driver(prof).list_models() if m["slug"] == saved["model"]), None)
+                level = saved.get("level") or ""
+                if found is None:
+                    add(key, f"закреплённая модель {saved['model']!r} пропала из `codex debug models`")
+                elif not found["levels"]:
+                    add(key, f"каталог не перечисляет уровни рассуждений модели {saved['model']!r}: закреплённый уровень "
+                             f"{level or '—'} подтвердить нельзя")
+                elif level not in found["levels"]:
+                    add(key, f"модель {saved['model']!r} больше не поддерживает закреплённый уровень {level or '—'} "
+                             f"(поддерживаются: {', '.join(found['levels'])})")
             else:
                 models = pool.driver(prof).list_models()
                 slug_effort = _agy_transport(core).slug_effort
@@ -722,6 +775,11 @@ def drift(core, cfg: dict, plan: dict, pool: DriverPool) -> list[dict]:
         cur_access = str(machine_layer(core, cfg).get("agy", {}).get("reviewer_access") or "files")
         if cur_access != plan_access:
             add("access", f"права проверяющего agy изменились: было {plan_access}, стало {cur_access}")
+    plan_codex = (plan.get("access") or {}).get("codex_reviewer")
+    if plan_codex:
+        cur_codex = _codex_transport(core).REVIEWER_ACCESS
+        if cur_codex != plan_codex:
+            add("access", f"права проверяющего codex изменились: было {plan_codex}, стало {cur_codex}")
     for p in scenario_personas(core, cfg, plan["scenario"]):
         if f"reviewer:{p}" not in plan["assignments"]:
             add(f"reviewer:{p}", "персона сценария без назначения в плане (появилась после старта серии)")

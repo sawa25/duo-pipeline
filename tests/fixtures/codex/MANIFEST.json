@@ -5,6 +5,36 @@
     "probe": "П10",
     "rc": 0
   },
+  "chain_2_resume": {
+    "note": "resume T10: вторая точка накопительного usage, успешная команда",
+    "origin": "real",
+    "probe": "В1-03",
+    "rc": 0
+  },
+  "chain_3_resume": {
+    "note": "resume T10: третья точка накопительного usage, без команд",
+    "origin": "real",
+    "probe": "В1-04",
+    "rc": 0
+  },
+  "chain_4_resume_high": {
+    "note": "resume T10 с effort high: четвёртая точка, reasoning_output_tokens > 0",
+    "origin": "real",
+    "probe": "В1-05",
+    "rc": 0
+  },
+  "chain_5_resume_other_cwd": {
+    "note": "resume T10 с -C другого каталога: нить та же, команда идёт в новом каталоге (pwd), пятая точка usage",
+    "origin": "real",
+    "probe": "В1-11",
+    "rc": 0
+  },
+  "commentary_after_command": {
+    "note": "попытка получить ДВА final_answer: модель дала commentary, команду, commentary и ОДИН final_answer",
+    "origin": "real",
+    "probe": "В1-06",
+    "rc": 0
+  },
   "cut_midline": {
     "note": "префикс, ПОЛУЧЕННЫЙ читателем до SIGKILL (читатель сам выбрал момент обрыва); без дочитывания канала нельзя утверждать, что процесс не успел записать остаток строки; текст финала уже целиком, закрывающих скобок нет",
     "origin": "real",
@@ -17,11 +47,47 @@
     "probe": "П4",
     "rc": 2
   },
+  "input_too_large": {
+    "note": "промпт 1,5 МБ: отказ ДО хода — в stdout только thread.started, в stderr input_too_large; turn.failed/error и терминала нет",
+    "origin": "real",
+    "probe": "В1-13",
+    "rc": 1
+  },
   "killed_between_events": {
     "note": "SIGKILL группы между событиями; финала и turn.completed нет",
     "origin": "real",
     "probe": "П3",
     "rc": -9
+  },
+  "other_model_read": {
+    "note": "другая модель (вторая из каталога): команда без предшествующего commentary",
+    "origin": "real",
+    "probe": "В1-15",
+    "rc": 0
+  },
+  "outside_read_and_ls": {
+    "note": "чтение файла вне каталога запуска (разрешено) и ls -la; имя пользователя, даты и содержимое системного файла заменены нейтральными",
+    "origin": "real",
+    "probe": "В1-10",
+    "rc": 0
+  },
+  "patch_rejected_no_item": {
+    "note": "apply_patch в -s read-only: отклонён, item в потоке нет; причина — строка ERROR в stderr",
+    "origin": "real",
+    "probe": "В1-14",
+    "rc": 0
+  },
+  "plan_tool_no_todo": {
+    "note": "просьба вести список шагов: item типа todo_list/reasoning не пришли; только commentary, команда, final",
+    "origin": "real",
+    "probe": "В1-07",
+    "rc": 0
+  },
+  "reads_variety": {
+    "note": "семь разных команд подряд, две завершились ошибкой (status failed, exit_code 129 и 1); вывод справки git усечён до первых двух строк",
+    "origin": "real",
+    "probe": "В1-08",
+    "rc": 0
   },
   "resume_ephemeral_missing": {
     "note": "resume нити, созданной с --ephemeral, процесс которой затем убит: rollout не найден; одной пробой нельзя разделить причины (ephemeral или обрыв), адаптер --ephemeral не использует",
@@ -47,6 +113,12 @@
     "probe": "П5",
     "rc": 0
   },
+  "stdin_500k_ok": {
+    "note": "промпт 500 КБ по stdin принят; вход ≈164 тыс. токенов, финал — по существу",
+    "origin": "real",
+    "probe": "В1-12",
+    "rc": 0
+  },
   "success": {
     "note": "успех, thread T1; WARNING политики нити и ERROR-строка обновления моделей в stderr",
     "origin": "real",
@@ -59,12 +131,6 @@
     "probe": "П1",
     "rc": 0
   },
-  "synthetic_tool_completed": {
-    "note": "УСПЕШНЫЙ command_execution: формат — ГИПОТЕЗА (живьём не получен, песочница не запускает команды)",
-    "origin": "synthetic",
-    "probe": "—",
-    "rc": 0
-  },
   "synthetic_wrapper_abort_second": {
     "note": "второй вариант ABORT по тексту исходника обёртки; живьём не получен",
     "origin": "synthetic",
@@ -75,6 +141,12 @@
     "note": "шум обёртки в stdout вперемешку с событиями: в живых пробах НЕ наблюдался (защитная фикстура)",
     "origin": "synthetic",
     "probe": "—",
+    "rc": 0
+  },
+  "tool_read_completed": {
+    "note": "УСПЕШНЫЙ command_execution (head -n 1 в -s read-only): пара started(in_progress, exit_code null) и completed(completed, exit_code 0, вывод); перед командой commentary; нить T10 — первая точка цепочки usage",
+    "origin": "real",
+    "probe": "В1-01",
     "rc": 0
   },
   "tools_rejected": {
@@ -112,5 +184,11 @@
     "origin": "real",
     "probe": "П12",
     "rc": 1
+  },
+  "write_denied_no_item": {
+    "note": "запись в -s read-only: ядро отвечает Read-only file system; item command_execution в потоке НЕТ, отказ виден только в тексте ответа",
+    "origin": "real",
+    "probe": "В1-02",
+    "rc": 0
   }
 }

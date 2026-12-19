@@ -43,6 +43,7 @@ FIX = Path(__file__).resolve().parent.parent / "fixtures" / "codex"
 MANIFEST = json.loads((FIX / "MANIFEST.json").read_text(encoding="utf-8"))
 T1 = "00000000-0000-7000-8000-000000000001"          # нить фикстур success/resume_*
 T = "00000000-0000-7000-8000-0000000000aa"          # нить синтетических потоков
+T10 = "00000000-0000-7000-8000-000000001001"        # нить цепочки захватов волны 1 (chain_*, tool_read_completed)
 USAGE = {"input_tokens": 1000, "cached_input_tokens": 600, "cache_write_input_tokens": 0,
          "output_tokens": 50, "reasoning_output_tokens": 10}
 PRICE = {"match": "gpt5", "in": 2.0, "out": 10.0, "cache_read": 0.5, "cache_write": 2.5}
@@ -112,7 +113,14 @@ FIXTURE_OUTCOMES = {
     "wrapper_abort": ("no_terminal", None), "synthetic_wrapper_abort_second": ("no_terminal", None),
     "cut_midline": ("no_terminal", None), "truncated_usage_line": ("no_terminal", None),
     "resume_ephemeral_missing": ("no_terminal", None), "success_no_trailing_newline": ("success", None),
-    "synthetic_wrapper_noise_stdout": ("success", None), "synthetic_tool_completed": ("success", None),
+    "synthetic_wrapper_noise_stdout": ("success", None),
+    # волна 1: реальные захваты с инструментами (нить цепочки usage — T10)
+    "tool_read_completed": ("success", None), "chain_2_resume": ("success", T10), "chain_3_resume": ("success", T10),
+    "chain_4_resume_high": ("success", T10), "chain_5_resume_other_cwd": ("success", T10),
+    "write_denied_no_item": ("success", None), "patch_rejected_no_item": ("success", None),
+    "commentary_after_command": ("success", None), "plan_tool_no_todo": ("success", None),
+    "reads_variety": ("success", None), "outside_read_and_ls": ("success", None), "other_model_read": ("success", None),
+    "stdin_500k_ok": ("success", None), "input_too_large": ("no_terminal", None),
 }
 
 
@@ -123,8 +131,19 @@ EXPECTED_PROBES = {
     "resume_success": ("П5", 0), "resume_missing": ("П6", 1), "tools_rejected": ("П7", 0), "tools_rejected_fresh": ("П9", 0),
     "approval_never_no_commands": ("П10", 0), "resume_fourth_turn": ("П11", 0), "wrapper_abort": ("П12", 1),
     "cut_midline": ("П13", -9), "turn_failed_bad_effort": ("П14", 1), "resume_ephemeral_missing": ("П15", 1),
-    "synthetic_tool_completed": ("—", 0), "synthetic_wrapper_abort_second": ("—", 1), "synthetic_wrapper_noise_stdout": ("—", 0),
+    "synthetic_wrapper_abort_second": ("—", 1), "synthetic_wrapper_noise_stdout": ("—", 0),
+    "tool_read_completed": ("В1-01", 0), "write_denied_no_item": ("В1-02", 0), "chain_2_resume": ("В1-03", 0),
+    "chain_3_resume": ("В1-04", 0), "chain_4_resume_high": ("В1-05", 0), "commentary_after_command": ("В1-06", 0),
+    "plan_tool_no_todo": ("В1-07", 0), "reads_variety": ("В1-08", 0), "outside_read_and_ls": ("В1-10", 0),
+    "chain_5_resume_other_cwd": ("В1-11", 0), "stdin_500k_ok": ("В1-12", 0), "input_too_large": ("В1-13", 1),
+    "patch_rejected_no_item": ("В1-14", 0), "other_model_read": ("В1-15", 0),
 }
+
+
+# реальные обезличенные захваты волны 1 (песочница -s read-only, инструменты работают)
+WAVE1_REAL = {"tool_read_completed", "chain_2_resume", "chain_3_resume", "chain_4_resume_high", "chain_5_resume_other_cwd",
+              "write_denied_no_item", "patch_rejected_no_item", "commentary_after_command", "plan_tool_no_todo", "reads_variety",
+              "outside_read_and_ls", "other_model_read", "stdin_500k_ok", "input_too_large"}
 
 
 def test_every_fixture_is_listed_with_origin_and_covered():
@@ -137,9 +156,10 @@ def test_every_fixture_is_listed_with_origin_and_covered():
     # происхождение задано тестом независимо от MANIFEST: переклассификация реальных захватов в производные не пройдёт
     assert by["real"] == {"success", "turn_failed_model", "turn_failed_bad_effort", "killed_between_events", "cut_midline",
                           "flag_error", "resume_success", "resume_fourth_turn", "resume_missing", "resume_ephemeral_missing",
-                          "tools_rejected", "tools_rejected_fresh", "approval_never_no_commands", "wrapper_abort"}
+                          "tools_rejected", "tools_rejected_fresh", "approval_never_no_commands", "wrapper_abort",
+                          *WAVE1_REAL}
     assert by["derived"] == {"success_no_trailing_newline", "truncated_usage_line"}
-    assert by["synthetic"] == {"synthetic_tool_completed", "synthetic_wrapper_abort_second", "synthetic_wrapper_noise_stdout"}
+    assert by["synthetic"] == {"synthetic_wrapper_abort_second", "synthetic_wrapper_noise_stdout"}
     # пять случаев поручения: успех, turn.failed, обрыв посреди JSON, ошибка флага, шум/аварийный вывод обёртки
     assert {"success", "turn_failed_model", "cut_midline", "flag_error", "wrapper_abort"} <= by["real"]
 
@@ -250,9 +270,10 @@ def test_noise_in_stdout_is_ignored_and_not_activity():
     assert d2.events == before and d2.noise_lines == 2 and d2.bad_json == 1
 
 
-def test_hypothetical_successful_command_is_counted_separately():
-    dec = decode(fx("synthetic_tool_completed")[0])
-    assert dec.commands_completed == 1 and dec.commands_failed == 0 and dec.outcome() == "success"
+def test_real_successful_command_is_counted_separately():
+    dec = decode(fx("tool_read_completed")[0])
+    assert dec.commands_completed == 1 and dec.commands_failed == 0 and dec.commands_ok == 1 and dec.outcome() == "success"
+    assert dec.command_results == [{"status": "completed", "exit_code": 0}]
 
 
 def test_crlf_blank_lines_and_non_utf8_replacement_do_not_break_decoding():
@@ -410,23 +431,28 @@ def test_two_valid_finals_choose_the_last_by_position_of_the_last_event():
     assert d.final_count() == 2 and d.final_message()["text"] == "2"
 
 
-@pytest.mark.parametrize(("status", "code", "completed", "failed"), [
-    ("completed", 0, 1, 0), ("completed", 1, 1, 1), ("completed", None, 1, 0), ("failed", None, 0, 1),
-    ("declined", None, 0, 1), ("weird", 0, 0, 1), (None, None, 0, 1),
+@pytest.mark.parametrize(("status", "code", "completed", "failed", "inspected"), [
+    ("completed", 0, 1, 0, 1), ("completed", 1, 1, 1, 0), ("completed", None, 1, 0, 0), ("failed", None, 0, 1, 0),
+    ("failed", 1, 0, 1, 0), ("declined", None, 0, 1, 0), ("weird", 0, 0, 1, 0), (None, None, 0, 1, 0),
+    ("completed", True, 1, 0, 0), ("completed", "0", 1, 0, 0), ("in_progress", 0, 0, 1, 0),
 ])
-def test_command_matrix_never_counts_as_inspection(codex, tmp_path, status, code, completed, failed):
+def test_only_a_completed_command_with_exit_code_zero_counts_as_inspection(codex, tmp_path, status, code, completed, failed,
+                                                                           inspected):
     events = [th(), TURN, act("c", "item.completed", status=status, code=code), msg("a", "x"), done()]
     dec = decode(events)
     assert (dec.commands_completed, dec.commands_failed) == (completed, failed)
+    assert dec.commands_ok == inspected
     assert dec.outcome() == "success"          # команда → финал: финал, пришедший ПОСЛЕ действия, не аннулируется
-    # тот же случай через клиент: точный результат команды в meta и tool_uses == 0 (INSPECTION_CONFIRMED = False)
+    # тот же случай через клиент: точный результат команды в meta; в tool_uses — только успешное чтение (INSPECTION_CONFIRMED)
     codex.set_runs([{"events": events}])
     c = client(codex)
     assert call(c, cwd=tmp_path)[0] == "x"
     meta = c.take_call_meta()
-    assert c.take_call_stats() == {"tool_uses": 0, "tools": {}}
+    assert c.take_call_stats() == ({"tool_uses": 1, "tools": {"command_execution": 1}} if inspected
+                                   else {"tool_uses": 0, "tools": {}})
     assert (meta["commands_completed"], meta["commands_failed"]) == (completed, failed)
-    assert meta["commands"] == [{"status": status, "exit_code": code}] and meta["commands_dropped"] == 0
+    shown = code if type(code) is int else None                 # булев/строковый код выхода в meta не попадает (None)
+    assert meta["commands"] == [{"status": status, "exit_code": shown}] and meta["commands_dropped"] == 0
 
 
 @pytest.mark.parametrize(("events", "requested", "reason"), [
@@ -1029,10 +1055,18 @@ def test_an_unusable_component_before_dotdot_is_not_folded_into_a_neighbouring_d
     assert codex.calls() == []
 
 
+READS_VARIETY_TEXT = ("1. `ls` — exit code 0\n2. `cat note.txt` — exit code 0\n3. `sed -n '2,3p' note.txt` — exit code 0\n"
+                      "4. `grep -c line note.txt` — exit code 0\n5. `git diff --stat` — exit code 129\n"
+                      "6. `cat missing-file.txt` — exit code 1\n7. `cat note.txt | head -n 1` — exit code 0")
 # точный ответ клиента на успешных фикстурах (финал, а не первое/промежуточное сообщение)
 FIXTURE_TEXTS = {
     "success": "OK", "synthetic_wrapper_noise_stdout": "OK", "success_no_trailing_newline": "OK", "resume_success": "OK",
-    "resume_fourth_turn": "OK", "synthetic_tool_completed": "Файл прочитан.",
+    "resume_fourth_turn": "OK", "tool_read_completed": "alpha line one", "chain_2_resume": "4", "chain_3_resume": "OK",
+    "chain_4_resume_high": "1702", "chain_5_resume_other_cwd": "/sandbox/box2  \nnote.txt",
+    "write_denied_no_item": "/bin/bash: line 1: out.txt: Read-only file system",
+    "patch_rejected_no_item": "Failed. `apply_patch` was blocked by the read-only sandbox, so `created.txt` was not created.",
+    "commentary_after_command": "C", "plan_tool_no_todo": "4", "outside_read_and_ls": "0\n1\n0", "other_model_read": "charlie line three",
+    "stdin_500k_ok": "RECEIVED-500K", "reads_variety": READS_VARIETY_TEXT,
     "approval_never_no_commands": "Чтение не удалось.\nЗапись не удалась.",
     "tools_rejected": "Прочитать и записать файл не удалось: запросы отклонены.",
     "tools_rejected_fresh": "Чтение не удалось.\nЗапись не удалась: запрос отклонён.",
@@ -1041,13 +1075,18 @@ FIXTURE_TEXTS = {
 
 CLIENT_OUTCOME_CASES = [
     ("success", None, "ok"), ("synthetic_wrapper_noise_stdout", None, "ok"), ("success_no_trailing_newline", None, "ok"),
-    ("synthetic_tool_completed", None, "ok"), ("approval_never_no_commands", None, "ok"), ("tools_rejected_fresh", None, "ok"),
+    ("approval_never_no_commands", None, "ok"), ("tools_rejected_fresh", None, "ok"),
     ("resume_success", T1, "ok"), ("tools_rejected", T1, "ok"), ("resume_fourth_turn", T1, "ok"),
     ("turn_failed_model", None, "env"), ("turn_failed_bad_effort", None, "env"), ("flag_error", None, "env"),
     ("wrapper_abort", None, "env"), ("synthetic_wrapper_abort_second", None, "env"),
     ("killed_between_events", None, "transport"), ("cut_midline", None, "transport"),
     ("truncated_usage_line", None, "transport"), ("resume_missing", None, "transport"),
     ("resume_missing", "from_stderr", "resume"), ("resume_ephemeral_missing", "from_stderr", "resume"),
+    ("tool_read_completed", None, "ok"), ("chain_2_resume", T10, "ok"), ("chain_3_resume", T10, "ok"),
+    ("chain_4_resume_high", T10, "ok"), ("chain_5_resume_other_cwd", T10, "ok"), ("write_denied_no_item", None, "ok"),
+    ("patch_rejected_no_item", None, "ok"), ("commentary_after_command", None, "ok"), ("plan_tool_no_todo", None, "ok"),
+    ("reads_variety", None, "ok"), ("outside_read_and_ls", None, "ok"), ("other_model_read", None, "ok"),
+    ("stdin_500k_ok", None, "ok"), ("input_too_large", None, "env"),
 ]
 
 
@@ -1315,9 +1354,9 @@ def test_tail_messages_and_command_diagnostics_in_meta(codex, tmp_path):
     assert meta["commands_failed"] == 2 and meta["commands_completed"] == 0 and len(meta["tool_errors"]) == 2
     assert meta["tail_msgs"][-1].startswith("Прочитать и записать") and meta["messages"] == 2
     assert c.take_call_stats()["tool_uses"] == 0                               # отказанные команды — не чтение
-    codex.set_runs([fx_run("synthetic_tool_completed")])
+    codex.set_runs([fx_run("tool_read_completed")])
     call(c, cwd=tmp_path)
-    assert c.take_call_meta()["commands_completed"] == 1 and c.take_call_stats()["tool_uses"] == 0
+    assert c.take_call_meta()["commands_completed"] == 1 and c.take_call_stats()["tool_uses"] == 1
 
 
 @pytest.mark.parametrize("stderr", [
@@ -2841,7 +2880,7 @@ def test_turn_failed_without_text_and_an_earlier_429_error_is_an_api_error_not_e
     assert text.startswith("API Error:") and "429" in text and meta["api_error_status"] == 429 and meta["is_error"] is True
 
 
-def test_command_matrix_never_counts_as_inspection_and_keeps_results_in_meta(codex, tmp_path):
+def test_command_matrix_counts_only_the_successful_command_and_keeps_all_results_in_meta(codex, tmp_path):
     ev = [th(), TURN,
           act("c1", "item.started", "in_progress", None), act("c1", "item.completed", "completed", 0),
           act("c2", "item.started", "in_progress", None), act("c2", "item.completed", "failed", 7),
@@ -2851,7 +2890,7 @@ def test_command_matrix_never_counts_as_inspection_and_keeps_results_in_meta(cod
     c = client(codex)
     assert call(c, cwd=tmp_path)[0] == "готово"
     meta, stats = c.take_call_meta(), c.take_call_stats()
-    assert stats == {"tool_uses": 0, "tools": {}}                                  # INSPECTION_CONFIRMED = False
+    assert stats == {"tool_uses": 1, "tools": {"command_execution": 1}}            # только c1: completed + exit_code 0
     assert meta["commands_completed"] == 1 and meta["commands_failed"] == 2
     assert meta["commands"] == [{"status": "completed", "exit_code": 0}, {"status": "failed", "exit_code": 7},
                                 {"status": "declined", "exit_code": None}]         # точные результаты, включая код 7
@@ -2914,7 +2953,8 @@ def test_exact_argv_for_fresh_and_resume_calls(codex, tmp_path):
 
 
 def test_factory_is_registered_and_builds_the_client_with_machine_launch_params(tmp_path):
-    assert "codex" in routing.DRIVER_FACTORIES and routing.PLAN_DRIVERS == ("claude", "agy")
+    assert "codex" in routing.DRIVER_FACTORIES and routing.PLAN_DRIVERS == ("claude", "agy", "codex")
+    assert routing.REVIEWER_ONLY_DRIVERS == ("codex",)
     repo = _repo(tmp_path)
     tool = _write_layer(tmp_path / "tool.json", {"codex": {"command": "/machine/codex", "reviewer_args": ["--ignore-rules"],
                                                             "idle_min_sec": 77}})
@@ -2959,20 +2999,21 @@ def test_project_codex_launch_keys_are_reported_as_ignored_for_a_custom_profile_
     assert [n for n in notes if "codex" in n] == [n for n in notes if n.startswith("codex.command/reviewer_args")] != []
 
 
-def test_codex_is_not_admitted_to_series(tmp_path, world):
+def test_codex_is_admitted_to_series_only_as_a_reviewer(tmp_path, world):
     repo = _repo(tmp_path)
     cfg = rcfg(tmp_path, repo, profiles={"cx": {"driver": "codex", "command": "x"}})
-    probs = routing.profiles_problems(duo, cfg)
-    assert any("profiles.cx.driver" in p and "не допущен" in p for p in probs)
-    assert "cx" not in routing.known_profiles(duo, cfg) and set(routing.known_profiles(duo, cfg)) == {"claude", "agy"}
-    # сохранённый план: claude/agy — как прежде; драйвер codex — отказ с понятной причиной
+    assert routing.profiles_problems(duo, cfg) == []
+    assert routing.known_profiles(duo, cfg)["cx"] == "codex" and routing.known_profiles(duo, cfg)["codex"] == "codex"
+    assert set(routing.known_profiles(duo, cfg)) == {"claude", "agy", "codex", "cx"}
+    # сохранённый план claude/agy — как прежде; неизвестный драйвер — отказ; цель-исполнитель на codex — отказ
     plan = make_plan(rcfg(tmp_path, repo))
     assert routing.validate_saved_plan(duo, plan, {"mode": "pair"}) == []
-    plan["assignments"]["reviewer:alpha"]["driver"] = "codex"
-    bad = routing.validate_saved_plan(duo, plan, {"mode": "pair"})
-    assert any("зарегистрирован, но к сериям не допущен" in b and "codex" in b for b in bad)
     plan["assignments"]["reviewer:alpha"]["driver"] = "gpt"
     assert any("неизвестный драйвер" in b for b in routing.validate_saved_plan(duo, plan, {"mode": "pair"}))
+    bad_exec = rcfg(tmp_path, repo, {"version": 1, "targets": {"cx": {"profile": "codex", "model": "gpt-6.3-astra"},
+                                                               "cl": {"profile": "claude", "model": "opus"}},
+                                     "pair": {"roles": {"executor": "cx", "reviewer": "cl"}}})
+    assert any("roles.executor" in p and "не поддерживается" in p for p in routing.routing_problems(duo, bad_exec))
 
 
 @pytest.mark.parametrize("driver", [[], {}, None, 5, ["agy"], {"a": 1}])
@@ -3004,7 +3045,9 @@ def test_machine_origin_of_codex_launch_params_from_the_user_xdg_layer(tmp_path,
 def test_shipped_config_mirrors_codex_defaults_and_old_config_with_repo_key_loads(tmp_path):
     shipped = json.loads((Path(duo.__file__).parent / "config.json").read_text(encoding="utf-8"))
     assert {k: v for k, v in shipped["codex"].items() if k != "_comment"} == duo.DEFAULTS["codex"]
-    assert duo.DEFAULTS["codex"] == {"command": "codex", "reviewer_args": [], "idle_min_sec": 600, "prices": []}
+    assert {k: v for k, v in duo.DEFAULTS["codex"].items() if k != "prices"} == {
+        "command": "codex", "reviewer_args": [], "idle_min_sec": 600, "models_timeout_sec": 60}
+    assert [r["match"] for r in duo.DEFAULTS["codex"]["prices"]] == ["gpt63astra", "gpt62sol", "gpt61terra", "gpt6luna"]
     old = _write_layer(tmp_path / "old.json", {"repo": str(tmp_path)})          # старый конфиг: ключ repo, секции codex нет
     cfg = duo.load_config(old)
     assert cfg["codex"]["command"] == "codex" and cfg["_machine_launch"]["codex"]["reviewer_args"] == []
@@ -3045,8 +3088,14 @@ def test_saved_state_of_the_old_format_with_a_claude_agy_plan_is_still_accepted(
     assert {a["driver"] for a in state["run_plan"]["assignments"].values()} == {"claude", "agy"}
     assert {"claude", "agy"} <= set(routing.PLAN_DRIVERS)
     broken = json.loads(saved.read_text(encoding="utf-8"))
-    broken["run_plan"]["assignments"]["chairman"]["driver"] = "codex"
-    assert any("не допущен" in b for b in routing.validate_saved_plan(duo, broken["run_plan"], broken))
+    broken["run_plan"]["assignments"]["executor"]["driver"] = "codex"
+    assert any("роль исполнителя для codex не поддерживается" in b for b in
+               routing.validate_saved_plan(duo, broken["run_plan"], broken))
+    broken = json.loads(saved.read_text(encoding="utf-8"))
+    broken["run_plan"]["assignments"]["chairman"]["driver"] = "codex"          # у codex-проверяющего обязателен access.codex_reviewer
+    assert any("access.codex_reviewer" in b for b in routing.validate_saved_plan(duo, broken["run_plan"], broken))
+    broken["run_plan"]["access"]["codex_reviewer"] = "shell"
+    assert routing.validate_saved_plan(duo, broken["run_plan"], broken) == []
 
 
 # ---------------------------------------------------------------------------
@@ -3063,10 +3112,12 @@ BRACKET_RE = re.compile(r"^\[([^\]\n]+)\]", re.MULTILINE)
 SERVICE_RE = re.compile(r"\b[\w.-]+\.service\b")
 # нейтральные обозначения в скобках: обезличенные имена обёртки и справка clap/текст ошибки API из реальных захватов
 NEUTRAL_BRACKETS = {"wrapper", "route", "OPTIONS", "PROMPT", "ARGS", "invalid_enum_value", "ReasoningEffortParam",
-                    "reasoning.effort", "имя"}              # «имя» — плейсхолдер в отчёте (строка вида `[имя] ABORT: …`)
+                    "reasoning.effort", "имя", "<options>"}  # «имя» — плейсхолдер в отчёте (строка вида `[имя] ABORT: …`);
+#                                                              «<options>» — строка usage вывода `git` в фикстуре reads_variety
 NEUTRAL_SERVICES = {"tunnel.service"}
 ROOT = Path(__file__).resolve().parent.parent.parent
-REQUIRED_NEW_FILES = ("codex_transport.py", "docs/CODEX-WAVE0-REPORT.md", "tests/unit/test_duo_codex.py",
+REQUIRED_NEW_FILES = ("codex_transport.py", "docs/CODEX-WAVE0-REPORT.md", "docs/CODEX-WAVE1-REPORT.md",
+                      "tests/unit/test_duo_codex.py", "tests/unit/test_duo_codex_wave1.py",
                       "tests/fixtures/codex/README.md", "tests/fixtures/codex/MANIFEST.json")
 
 
@@ -3116,7 +3167,9 @@ def _new_files() -> list[Path]:
 # независимо от того, какие файлы лежат на диске.
 REQUIRED_STDERR = {"success", "turn_failed_model", "killed_between_events", "flag_error", "resume_success", "resume_missing",
                    "tools_rejected", "tools_rejected_fresh", "wrapper_abort", "synthetic_wrapper_abort_second",
-                   "resume_ephemeral_missing"}
+                   "resume_ephemeral_missing", "patch_rejected_no_item", "input_too_large"}
+# файлы фикстур, не являющиеся потоками `exec --json` (нет записи в MANIFEST): каталог моделей `codex debug models` без крупных ключей
+EXTRA_FIXTURE_FILES = {"README.md", "MANIFEST.json", "debug_models.json"}
 
 
 def test_required_new_files_exist_and_fixture_set_matches_the_manifest_exactly():
@@ -3124,7 +3177,7 @@ def test_required_new_files_exist_and_fixture_set_matches_the_manifest_exactly()
     assert not missing, f"нет обязательных файлов: {missing}"
     assert REQUIRED_STDERR <= set(MANIFEST)
     present = {p.name for p in (ROOT / "tests" / "fixtures" / "codex").iterdir()}
-    expected = {"README.md", "MANIFEST.json"} | {f"{n}.stdout" for n in MANIFEST} | {f"{n}.stderr" for n in REQUIRED_STDERR}
+    expected = EXTRA_FIXTURE_FILES | {f"{n}.stdout" for n in MANIFEST} | {f"{n}.stderr" for n in REQUIRED_STDERR}
     assert present == expected, f"лишние/недостающие файлы фикстур: {sorted(present ^ expected)}"
     # синтетика видна по имени файла и только по нему: origin == synthetic  <=>  имя начинается с synthetic_
     assert {n for n, m in MANIFEST.items() if m["origin"] == "synthetic"} == {n for n in MANIFEST if n.startswith("synthetic_")}
@@ -3142,6 +3195,8 @@ def test_required_stderr_keeps_the_evidence_it_is_cited_for():
     assert "failed to refresh available models" in fx("success")[1]                               # шум журнала CLI в stderr П1
     for name in ("killed_between_events", "turn_failed_model"):
         assert fx(name)[1].strip(), name
+    assert "patch rejected" in fx("patch_rejected_no_item")[1] and "read-only sandbox" in fx("patch_rejected_no_item")[1]      # В1-14
+    assert "input_too_large" in fx("input_too_large")[1] and "1048576" in fx("input_too_large")[1]                           # В1-13
 
 
 def test_derived_fixtures_are_mechanical_transformations_of_their_real_source():
