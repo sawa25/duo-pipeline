@@ -1,22 +1,18 @@
 ---
 name: expertneon
-description: Применяй по запросу «используй expertneon» или /expertneon. Независимая проверка плана и реализации с помощью Gemini 4 Neon High через agy-ge, включая повторное ревью исправлений.
+description: По запросу «используй expertneon» или /expertneon привлекай Gemini 4 Neon High через agy-ge как советника до планирования для сравнения подходов либо для независимого ревью плана, реализации и исправлений.
 ---
 
 # Gemini 4 Neon High через agy-ge
 
-Сначала прочитай общие инструкции в `~/.cursor/skills/expertastra/WORKFLOW.md` и следуй им на протяжении задачи. Для всех проверок используй `--expert expertneon`. Если запрошена реализация, по умолчанию нужны оба этапа.
-
-Проверка плана
+Прочитай `~/.cursor/skills/expertastra/WORKFLOW.md`. Для этого эксперта запускай
 
 ```bash
-python3 "$HOME/.cursor/skills/expertastra/scripts/review.py" --expert expertneon --stage plan
+python3 "$HOME/.cursor/skills/expertastra/scripts/review.py" --expert expertneon --stage advice
 ```
 
-Проверка кода
-
-```bash
-python3 "$HOME/.cursor/skills/expertastra/scripts/review.py" --expert expertneon --stage implementation
-```
-
-При каждом вызове передавай материалы через stdin. Если общий файл недоступен или эксперт не ответил, остановись и сообщи о проблеме.
+Передай задачу через stdin. Для выбора подхода используй `advice` без плана и кода.
+Для ревью замени этап на `plan` или `implementation` и добавь `--journal` по общей инструкции.
+До любых доработок проверь `next_action`. При `stop_owner` остановись, при `supply_context` сначала дополни материалы. Не реализуй автоматически все замечания.
+Если нужны оба эксперта, используй один запуск с `--expert both`.
+При отсутствии общего файла сообщи об этом. Не подменяй эксперта своим ответом.
