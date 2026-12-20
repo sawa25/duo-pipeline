@@ -116,7 +116,7 @@ duo setup                # в каталоге проекта
 | `review.errata_cross_check` | механическая сверка эррат (P14, серия `p14errata`): после impl-итерации оркестратор ДО вызова ревьюеров сверяет ID эррат принятого плана с отчётом — «забыл/молча пропустил» ловится дёшево, без трат бюджета дуэта (инцидент a3int: отчёт заявил «Э1–Э10 реализованы», пяти эррат не было). `table` (дефолт) — ID должен стоять в строке markdown-таблицы отчёта («в прозе, но не в таблице» = не покрыт; механизмация правила «нет таблицы „эрраты → реализация“ = REVISE»); `mention` — достаточно упоминания токена в тексте; `off` — слой выключен. ID: `Е<число>` (канон, кириллица), эквивалентны латинская `E` и `Э`, суффикс-буква (`Е3a`) — часть токена; блоки кода и HTML-комментарии не матчатся. Непокрытые → авто-REVISE с точным списком (ревьюеры не вызываются); после 3 проверок без прогресса (множество непокрытых не сжимается) авто-REVISE отключается до конца серии — дело идёт к ревьюерам + WARNING. Эрраты без ID — skip + WARNING (контекстная сверка остаётся на ревьюерах). Событие `errata_cross_check {…}` — в orchestrator.log, счётчики — в `state.errata_xcheck` |
 | `parallel.isolate_cgroup` / `memory_max` / `memory_swap_max` | Н51/Н52 (по умолчанию выкл.): `run` в фоне запускается в собственной области `systemd-run --user --scope` с `MemoryMax=`/`MemorySwapMax=` (`"16G"`, `"2G"`, `"50%"`; пусто — без лимита). OOM убивает область, а не оболочку/IDE; гибель родителя оркестратор не уносит. Лимит зависит от памяти машины — выбирать на месте (не из проектного слоя, если стенды различаются). Нет `systemd-run` или пользовательской сессии — оркестратор идёт без изоляции и **говорит об этом** |
 | `notify.command` / `notify.command_timeout_sec` | второй канал уведомлений (Н54) наряду с `notify.desktop`: argv **без shell** (`["/путь/к/send", "{title}", "{body}"]`; подстановки в каждом аргументе, плюс переменные `DUO_NOTIFY_TITLE`/`DUO_NOTIFY_BODY`), таймаут 20 с. Им пользуются и оркестратор при остановке, и надзор; итог доставки — в журнале. Мусор в ключе (не список непустых строк, нулевой/нечисловой таймаут) `run` отклоняет: `ОТКАЗ: ошибки конфигурации`; надзор конфиги проектов не валидирует (его падение остановило бы все проекты) и канал с мусорным значением не использует |
-| `supervisor`, `notify`, `limits`, `timeouts`, `duo`, `pair`, `expert`, `gemini`, `pair2`, `review`, `parallel`, `solo` | те же секции, что в config.json инструмента (см. `_comment`-поля там) |
+| `supervisor`, `notify`, `limits`, `timeouts`, `duo`, `pair`, `expert`, `review`, `parallel`, `solo` | те же секции, что в config.json инструмента (см. `_comment`-поля там). Секции deprecated-режимов `gemini`/`pair2` остаются для старых серий и в повседневной работе не нужны |
 
 ### Гейты поставки (R3): `gates.steps`
 
@@ -208,7 +208,7 @@ DUO_GATES_CPUS=0-23
 | интерпретатор оркестратора и гейтов (`{py}`, `{pybin}`) | `DUO_PYTHON` в env-файле | автопоиск лаунчера: `env311` в anaconda/miniconda → `python3.12/3.11/python3` (≥ 3.11). Выбранный интерпретатор лаунчер ЭКСПОРТИРУЕТ как `DUO_PYTHON`: его видят исполнитель/ревьюеры и шаги гейтов, поэтому `executor_env_hint` может ссылаться на `$DUO_PYTHON`, а не на путь машины |
 | ядра для `taskset` (`{cpus}`) | `DUO_GATES_CPUS` в env-файле (или `gates.cpus`, если одинаково на всех машинах) | все ядра, доступные процессу |
 | `claude` (и `node` его shebang) в `PATH` | лаунчер сам добавляет `~/.local/bin`. Для **службы** надзора (systemd `--user`) PATH урезан: нужен `Environment=PATH=…` в unit-файле (каталоги `claude` **и** `node`) либо `claude_bin` (Н50) | как есть; без них возобновление упадёт, `run` откажет предполётом, а надзор покажет `env-broken` |
-| Antigravity CLI для режимов `expert`, `gemini` и `pair2` (команда запуска, обёртка машины) | `expert.agy.command` (режимы `gemini`/`pair2` и панели дашборда берут её же; отдельная `gemini.agy.command` / `pair2.agy.command` нужна лишь если у режимов разные обёртки) в **машинном слое** `${XDG_CONFIG_HOME:-~/.config}/duo-pipeline/config.json`: имя или путь исполняемого файла (может быть своя обёртка с нужным аккаунтом/сетью). В проектный слой и в git не писать: на другой машине имя другое | `agy` из PATH; нет в PATH — `run --mode expert|gemini` откажет предполётом до правок серии. Модели режима — `agy models` (`docs/CHEATSHEET-CONTROL.md`, «Режим expert», «Режим gemini») |
+| Antigravity CLI: цели routing `profile: agy` и legacy-режим `expert` (команда запуска, обёртка машины) | `expert.agy.command` (deprecated-режимы `gemini`/`pair2` и панели дашборда берут её же) в **машинном слое** `${XDG_CONFIG_HOME:-~/.config}/duo-pipeline/config.json`: имя или путь исполняемого файла (может быть своя обёртка с нужным аккаунтом/сетью). В проектный слой и в git не писать: на другой машине имя другое | `agy` из PATH; нет в PATH — серия с целью `agy` или `run --mode expert` откажет предполётом до правок серии. Модели — `agy models` (`docs/CHEATSHEET-CONTROL.md`, «Режим expert», «Маршрутизация харнессов») |
 | профиль модели, каталог персон | `claude_config_dir`, `council_agents_dir` (в config.json инструмента; `~`/`$VAR` раскрываются) | `~/.claude-glm`, `~/.claude/agents` |
 | модели персонажей на этой машине (какая модель у Фейнмана, Сократа, Торвальдса, Медоуза, исполнителя) | дашборд `duo dashboard` → вкладка «Модели персонажей» (пишет машинный слой `${XDG_CONFIG_HOME:-~/.config}/duo-pipeline/config.json`) | значения из `models` в config.json инструмента; проектный `.duo/config.json` сильнее |
 | адрес и порт дашборда | `dashboard.host`, `dashboard.port` (config.json инструмента или машинный слой) | `127.0.0.1:8765` |
@@ -240,7 +240,9 @@ DUO_GATES_CPUS=0-23
   останавливается при выходе из ssh. Что делает, ловушки и чек-лист включения —
   `docs/CHEATSHEET-WATCHDOG-FAILSAFE.md`, «Таймер надзора на конкретной машине».
 
-### GLM под `agy` (для режима `pair2` и выбора GLM в expert/gemini)
+### GLM под `agy` (только для deprecated-режима `pair2`; в повседневной работе GLM идёт через claude CLI)
+
+> Раздел оставлен для старых серий `pair2`/`gemini`: новая серия берёт GLM через claude CLI (цель `profile: claude`, пресеты `pairglm`/`duoglm`/`pairastra`/`pairneon`).
 
 Инструмент сам с z.ai не разговаривает и ключей не хранит: ему нужно, чтобы **`agy` на машине видел модели GLM как обычные**.
 Сделать это должна обёртка CLI — та, что указана в `expert.agy.command`. Контракт, который оркестратор и дашборд предполагают
@@ -310,6 +312,101 @@ endpoint z.ai» (loopback, случайный токен доступа, сам�
 | `claude_bin`, `claude_config_dir`, `expert.agy.command` и прочие launch-ключи | машинный слой | проектные значения этих ключей на routed-серии НЕ действуют (в журнале предупреждение); прежние серии `duo`/`pair` без `routing` читают их как раньше |
 | лимиты вывода/простоя claude (`claude_env_plan.CLAUDE_CODE_MAX_OUTPUT_TOKENS`, `claude_env_full.CLAUDE_STREAM_IDLE_TIMEOUT_MS`, `…BYTE_STREAM_IDLE_TIMEOUT_MS`) | любой слой | единственное, что проект вправе наложить на routed-профиль; `CLAUDE_CONFIG_DIR` и `ANTHROPIC_*` в env профиля запрещены |
 | привязка алиасов claude к моделям (`ANTHROPIC_DEFAULT_<АЛИАС>_MODEL`) | `settings.json` каталога профиля | без привязки стандартный алиас (`opus`, `sonnet`, …) в routed-цели — отказ; вместо алиаса можно указать явный идентификатор модели |
+
+**Пресеты — только машинный слой.** Блок `routing.presets` (имена связок моделей, `--preset NAME`) в проектном `.duo/config.json` не действует: серия
+отказывает «пресеты — машинный слой». Именно поэтому полный пример ниже — конфиг машины (вместе с обёртками `codex` и `agy`, которые тоже машинные):
+
+```json
+{
+  "codex": {
+    "command": "codex-kz"
+  },
+  "expert": {
+    "agy": {
+      "command": "agy-ge"
+    }
+  },
+  "routing": {
+    "version": 1,
+    "enabled": true,
+    "targets": {
+      "glm": {
+        "profile": "claude",
+        "model": "sonnet"
+      },
+      "glm54": {
+        "profile": "claude",
+        "model": "opus",
+        "effort": "high"
+      },
+      "astra": {
+        "profile": "codex",
+        "model": "gpt-6.3-astra",
+        "effort": "low"
+      },
+      "neon": {
+        "profile": "agy",
+        "model": "Gemini 4 Neon",
+        "effort": "high",
+        "style": "pair2"
+      },
+      "neonduo": {
+        "profile": "agy",
+        "model": "Gemini 4 Neon",
+        "effort": "high"
+      }
+    },
+    "presets": {
+      "pairglm": {
+        "roles": {
+          "executor": "glm",
+          "reviewer": "glm"
+        }
+      },
+      "duoglm": {
+        "roles": {
+          "executor": "glm",
+          "reviewer": "glm",
+          "chairman": "glm"
+        }
+      },
+      "pairastra": {
+        "roles": {
+          "executor": "glm",
+          "reviewer": "astra"
+        }
+      },
+      "pairneon": {
+        "roles": {
+          "executor": "glm",
+          "reviewer": "neon"
+        }
+      },
+      "pairneonastra": {
+        "roles": {
+          "executor": "neonduo",
+          "reviewer": "astra"
+        }
+      },
+      "duoastraneon": {
+        "roles": {
+          "executor": "glm",
+          "reviewer": "astra",
+          "chairman": "glm"
+        },
+        "personas": {
+          "feynman2": "astra",
+          "socrates2": "neonduo",
+          "torvalds2": "astra",
+          "meadows2": "neonduo"
+        }
+      }
+    }
+  }
+}
+```
+
+Что значит каждый пресет (таблица «имя → кто поедет»), правила `--preset`, закрепление, `--resume` и `--rebuild-routing` — `docs/CHEATSHEET-CONTROL.md`, «Маршрутизация харнессов», подраздел «Пресеты». Ошибка в одном пресете останавливает routed-серии со всеми причинами: раздел `routing` проверяется целиком.
 
 **Секция `codex` (третий харнесс).** Адаптер Codex CLI (`codex_transport.py`) допущен к сериям **только как проверяющий** (reviewer/chairman в
 `pair` и `duo`): цель `{"profile": "codex", "model": "<slug или имя из `codex debug models`>", "effort"?}`; встроенный профиль `codex` существует всегда

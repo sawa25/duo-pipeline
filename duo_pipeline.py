@@ -16,14 +16,18 @@ duo_pipeline.py — оркестратор пайплайна «исполнит
   pair  исполнитель + ОДИН проверяющий (config pair.reviewer_plan/impl): те же стадии план -> код,
         проверяющий сам выносит VERDICT, на каждой стадии — пока не примет
   solo  (--solo) один исполнитель на дешёвой модели, только код, без плана и ревью
+Это слой «форма». Слой «связка» — именованные пресеты маршрутизации (`--preset NAME`, routing.presets машинного слоя): имя
+над формой pair|duo, называющее, какие модели на каких ролях; пресет сам определяет форму, закрепляется в state.json.
+Режим expert — legacy (обе роли на Antigravity CLI, в быту не используется); gemini и pair2 — deprecated (оставлены ради
+совместимости серий, не использовать: pair/duo с routing).
 Изоляция серии (--worktree | --isolation shared|worktree; пинуется в state.json):
   shared    общее дерево (по умолчанию); две живые shared-серии не допускаются (guard по .lock)
   worktree  своя папка .worktrees/<task> и ветка duo/<task>: параллельные серии; зона записи плана
             (## files_touch) + claim-gate при старте имплементации + merge с проверкой конфликтов
 
 Подкоманды:
-  init        --task NAME [--task-file F] [--mode duo|pair] [--worktree]   создать задачу (task.md, state.json)
-  run         --task NAME [--fg] [--continue|--resume] [--mode M] [--worktree] [--solo]
+  init        --task NAME [--task-file F] [--mode duo|pair | --preset NAME] [--worktree]   создать задачу (task.md, state.json)
+  run         --task NAME [--fg] [--continue|--resume] [--mode M | --preset NAME] [--worktree] [--solo]
               [--allow-shared-parallel] [--ignore-claims] [--wait-resources SEC]
                                               цикл: план -> ревью -> правки -> ... -> имплементация
                                               (без --fg — detached: ре-экзек в новой сессии,
@@ -245,7 +249,9 @@ DEFAULTS = {
     },
     # маршрутизация харнессов (docs/CHEATSHEET-CONTROL.md, «Маршрутизация»): разным участникам серии — разные модели
     # из разных харнессов (claude CLI и agy). Пусто — серии идут по прежним правилам (режимы duo/pair на claude).
-    # Только для НОВЫХ серий сценариев pair|duo; схема — routing.py (targets/pair/duo, version, enabled).
+    # Только для НОВЫХ серий сценариев pair|duo; схема — routing.py (targets/pair/duo/presets, version, enabled).
+    # Именованные пресеты (`--preset NAME`, routing.presets) — только машинный слой; в поставку их не кладём (имена и
+    # связки моделей выбирает владелец машины, пример — docs/CHEATSHEET-CONTROL.md).
     "routing": {},
     # машинные профили запуска (слои инструмента и пользователя; проектный слой этот ключ НЕ задаёт): имя →
     # {"driver": "claude", "claude_config_dir"?, "claude_bin"?} | {"driver": "agy", "command"?}. Встроенные
@@ -1087,7 +1093,7 @@ def _user_config_path() -> Path:
 
 # служебные ключи cfg, которые ставит ТОЛЬКО load_config: из слоёв файлов они вырезаются (слой не может подменить
 # снимок машинного слоя или признак «проектный profiles проигнорирован»)
-RESERVED_CFG_KEYS = ("_machine_launch", "_profiles_project_ignored")
+RESERVED_CFG_KEYS = ("_machine_launch", "_profiles_project_ignored", "_routing_presets_project")
 
 
 def machine_snapshot(cfg: dict) -> dict:
@@ -1111,14 +1117,15 @@ def machine_snapshot(cfg: dict) -> dict:
 
 
 def _routing_targets_replace(cfg: dict, layer: dict) -> None:
-    """Слой заменяет цель routing.targets.<имя> ЦЕЛИКОМ (а не сливает по полям: model/effort цели из разных слоёв
-    дали бы цель, которой никто не писал). Только если и слой, и cfg держат dict (иначе исключений нет — ошибку типа
-    выдаст ленивая routing.routing_problems)."""
+    """Слой заменяет цель routing.targets.<имя> и пресет routing.presets.<имя> ЦЕЛИКОМ (а не сливает по полям: model/effort
+    цели или роли пресета из разных слоёв дали бы связку, которой никто не писал). Только если и слой, и cfg держат dict
+    (иначе исключений нет — ошибку типа выдаст ленивая routing.routing_problems)."""
     lr, cr = layer.get("routing"), cfg.get("routing")
-    if isinstance(lr, dict) and isinstance(cr, dict) and isinstance(lr.get("targets"), dict) \
-            and isinstance(cr.get("targets"), dict):
-        for name in lr["targets"]:
-            cr["targets"].pop(name, None)
+    if isinstance(lr, dict) and isinstance(cr, dict):
+        for key in ("targets", "presets"):
+            if isinstance(lr.get(key), dict) and isinstance(cr.get(key), dict):
+                for name in lr[key]:
+                    cr[key].pop(name, None)
 
 
 def load_config(path: Path | None, repo: Path | str | None = None) -> dict:
@@ -1127,13 +1134,15 @@ def load_config(path: Path | None, repo: Path | str | None = None) -> dict:
     целиком), пути раскрываются (~/$VAR); проектный слой сильнее машинного.
     `_project_config_path` / `_user_config_path` — пути слоёв, если файлы существуют (иначе None).
     Маршрутизация: после слоёв инструмента и пользователя снимается `_machine_launch` (machine_snapshot), проектный
-    `profiles` отбрасывается (признак `_profiles_project_ignored`), служебные ключи из слоёв вырезаются. Исключений
+    `profiles` отбрасывается (признак `_profiles_project_ignored`), проектный `routing.presets` вырезается (признак
+    `_routing_presets_project`: пресеты — только машинный слой), служебные ключи из слоёв вырезаются. Исключений
     по содержимому `routing`/`profiles` здесь нет — типы проверяются лениво."""
     cfg = json.loads(json.dumps(DEFAULTS))  # deep copy
     project_path = Path(repo).resolve() / ".duo" / "config.json" if repo is not None else None
     user_path = _user_config_path()
     machine: dict | None = None
     profiles_ignored = False
+    presets_project: dict | None = None
     for i, layer in enumerate((path, user_path, project_path)):
         user = _read_json_layer(Path(layer) if layer is not None else None)
         if user:
@@ -1142,6 +1151,11 @@ def load_config(path: Path | None, repo: Path | str | None = None) -> dict:
             if i == 2 and "profiles" in user:
                 user.pop("profiles")
                 profiles_ignored = True
+            if i == 2 and isinstance(user.get("routing"), dict) and "presets" in user["routing"]:
+                # пресеты — только машинный слой: ключ вырезается, признак (по самому наличию ключа, даже пустого или не объекта)
+                # превращается ленивой routing.routing_problems/decide в ошибку «пресеты — машинный слой»
+                pr = user["routing"].pop("presets")
+                presets_project = {"names": sorted(str(k) for k in pr) if isinstance(pr, dict) else []}
             _routing_targets_replace(cfg, user)
             deep_merge(cfg, user)
         if i == 1:
@@ -1152,6 +1166,8 @@ def load_config(path: Path | None, repo: Path | str | None = None) -> dict:
     cfg["_machine_launch"] = machine
     if profiles_ignored:
         cfg["_profiles_project_ignored"] = True
+    if presets_project is not None:
+        cfg["_routing_presets_project"] = presets_project
     return cfg
 
 
@@ -4888,6 +4904,11 @@ SOLO_DONE
 # фактически изменённые файлы его worktree (правда о диске, а не только обещание плана).
 
 VALID_MODES = ("duo", "pair", "solo", *AGY_MODES)
+# словарь режимов для пользователя (код режимов не меняется — старые серии и публичный API живут): слой «форма» — solo|pair|duo,
+# слой «связка» — именованные пресеты маршрутизации (`--preset`, routing.presets). expert — legacy (обе роли на agy, в быту не
+# используется); gemini и pair2 — deprecated (оставлены ради совместимости state старых серий; новая серия — строка ВНИМАНИЕ в журнале)
+DEPRECATED_MODES = ("gemini", "pair2")
+LEGACY_MODES = ("expert",)
 VALID_ISOLATIONS = ("shared", "worktree")
 
 # грабля 11 (30.10.2026, боевой случай): план писал `## 12. files_touch` — секция не находилась,
@@ -5149,9 +5170,10 @@ def find_claim_conflicts(mine: list[str], holders: list[dict], ok: list[str] | N
 
 class Pipeline:
     def __init__(self, cfg: dict, task: str, solo: bool = False, mode: str | None = None,
-                 isolation: str | None = None, executor_model: str | None = None):
+                 isolation: str | None = None, executor_model: str | None = None, preset: str | None = None):
         self.cfg = cfg
         self.executor_model_flag = executor_model     # Н33: `run --executor-model` (алиас; пин в state)
+        self.preset_flag = preset                     # `run --preset NAME` (None — флага не было; "" — передан пустым)
         self.task = task
         self.repo = Path(cfg["repo"]).resolve()
         self.arts_root = self.repo / cfg["artifacts_dir"]
@@ -5164,6 +5186,17 @@ class Pipeline:
         # solo из state НЕ подхватывается молча: он меняет модель и запрещает ветку — его просят
         # флагом каждый раз, как и раньше. Пин нужен, чтобы `--continue`/`--resume`/сторож
         # продолжали серию в том режиме, в котором она начата, без повторения флагов.
+        # Пресет маршрутизации (`--preset` либо закреплённый в state): форма серии берётся из его блока; конфликт с флагами режима —
+        # отказ. Явный флаг с проблемой — sys.exit (как конфликт изоляции); проблема закреплённого пина без флага — причина отказа
+        # `run_plan_problem` (status/audit по такой серии живы). У серии с планом прогона живой конфиг НЕ читается.
+        self.preset: str | None = None
+        preset_problem = ""
+        if preset is not None or st0.get("preset"):
+            self.preset, pform, preset_problem = resolve_preset_request(cfg, st0, preset=preset, mode=mode, solo=solo)
+            if preset_problem and preset is not None:
+                sys.exit(f"ОТКАЗ: {preset_problem}")
+            if pform and not preset_problem:
+                mode = pform
         req = "solo" if solo else mode
         if req is None:
             req = st0.get("mode") if st0.get("mode") in ("duo", "pair", *AGY_MODES) else "duo"
@@ -5182,7 +5215,10 @@ class Pipeline:
         self.routing: dict | None = None
         self.run_plan_problem = ""
         self.routing_notes: list[str] = []
-        if st0.get("run_plan") is not None or cfg.get("routing", {}) != {}:
+        if preset_problem:
+            self.run_plan_problem = preset_problem
+        elif st0.get("run_plan") is not None or cfg.get("routing", {}) != {} or self.preset \
+                or cfg.get("_routing_presets_project"):
             self._init_routing(st0)
         if self.routing is not None and self.run_plan_problem == "":
             routing_mod, core = routing_modules()
@@ -5265,13 +5301,14 @@ class Pipeline:
             return
         if self.solo or self.mode not in routing.SCENARIOS or not self._series_is_fresh(st0):
             return
-        kind, msgs = routing.decide(core, self.cfg, self.mode)
+        kind, msgs = routing.decide(core, self.cfg, self.mode, preset=self.preset)
         if kind == "error":
             self.run_plan_problem = "ошибки конфигурации routing: " + "; ".join(msgs)
         elif kind == "note":
             self.routing_notes += msgs
         elif kind == "on":
-            self.routing = routing.build_plan(core, self.cfg, self.mode, executor_flag=self.executor_model_flag or "")
+            self.routing = routing.build_plan(core, self.cfg, self.mode, executor_flag=self.executor_model_flag or "",
+                                              preset=self.preset)
 
     def _peek_state(self) -> dict:
         """Состояние без выхода при отсутствии/порче (для разрешения режима/изоляции в __init__)."""
@@ -5590,6 +5627,8 @@ class Pipeline:
             except RoutingError as e:
                 log(self.task_dir, f"ОКРУЖЕНИЕ: {e}")
                 sys.exit(f"ОТКАЗ: маршрутизация не может назначить модели: {e}")
+        if plan.get("preset"):
+            log(self.task_dir, f"МАРШРУТ: пресет {plan['preset']} (форма {plan['scenario']})")
         for ln in routing.summary_lines(plan):
             log(self.task_dir, f"МАРШРУТ: {ln}")
         agy_mod = None
@@ -5669,9 +5708,11 @@ class Pipeline:
         st["executor_model"] = pinned_value
         st["executor_model_source"] = "flag" if want else "routing"
         st["run_plan"] = json.loads(json.dumps(plan))
+        if plan.get("preset"):
+            st["preset"] = plan["preset"]               # рядом с mode; тот же save_state, что и run_plan
         self.save_state(st)
         log(self.task_dir, f"МОДЕЛЬ: исполнитель серии закреплён на {pinned_value}; план прогона сохранён "
-                           f"(сценарий {plan['scenario']})")
+                           f"(сценарий {plan['scenario']}" + (f", пресет {plan['preset']}" if plan.get("preset") else "") + ")")
 
     def _rebuild_routing(self) -> None:
         """`run --rebuild-routing`: пересобрать назначения проверяющих и председателя из ТЕКУЩЕГО конфига (после дрейфа
@@ -5687,6 +5728,10 @@ class Pipeline:
             sys.exit(f"ОТКАЗ: --rebuild-routing: у серии '{self.task}' нет плана прогона — пересобирать нечего "
                      f"(план создаётся при первом запуске новой серии с включённым routing)")
         scenario = saved["scenario"]
+        pin = st.get("preset")
+        if pin != saved.get("preset") or not (pin is None or isinstance(pin, str)):
+            sys.exit(f"ОТКАЗ: --rebuild-routing: закрепление пресета повреждено (state.preset={pin!r}, "
+                     f"run_plan.preset={saved.get('preset')!r}) — пересобирать по догадке нельзя")
         r = self.cfg.get("routing") if "routing" in self.cfg else {}
         if not isinstance(r, dict) or not r:
             sys.exit("ОТКАЗ: --rebuild-routing: секция routing удалена из конфигурации; откат на прежние правила "
@@ -5694,12 +5739,19 @@ class Pipeline:
         if r.get("enabled") is False:
             sys.exit("ОТКАЗ: --rebuild-routing: routing.enabled=false — пересборка по выключенной секции невозможна "
                      "(продолжай без флага — серия идёт по сохранённому плану)")
-        problems = routing.routing_problems(core, self.cfg)
-        if problems:
-            sys.exit("ОТКАЗ: --rebuild-routing: ошибки секции routing: " + "; ".join(problems))
-        if not isinstance(r.get(scenario), dict):
-            sys.exit(f"ОТКАЗ: --rebuild-routing: в текущем routing нет блока сценария {scenario!r}, на котором "
-                     f"закреплена серия — вернуть блок либо продолжать без флага")
+        if pin is not None:
+            # серия на пресете: блок — ТОЛЬКО из текущего routing.presets[пин] (исчез — отказ, не откат на слот сценария)
+            kind, msgs = routing.decide(core, self.cfg, scenario, preset=pin)
+            if kind != "on":
+                sys.exit(f"ОТКАЗ: --rebuild-routing: пресет {pin!r}, на котором закреплена серия: " + "; ".join(msgs)
+                         + " — вернуть пресет либо продолжать без флага (серия идёт по сохранённому плану)")
+        else:
+            problems = routing.routing_problems(core, self.cfg)
+            if problems:
+                sys.exit("ОТКАЗ: --rebuild-routing: ошибки секции routing: " + "; ".join(problems))
+            if not isinstance(r.get(scenario), dict):
+                sys.exit(f"ОТКАЗ: --rebuild-routing: в текущем routing нет блока сценария {scenario!r}, на котором "
+                         f"закреплена серия — вернуть блок либо продолжать без флага")
         if self.executor_model_flag and not routing.flag_matches(saved, self.executor_model_flag):
             sys.exit(f"ОТКАЗ: --rebuild-routing: --executor-model {self.executor_model_flag} не совпадает с "
                      f"закреплённым исполнителем серии; исполнитель при пересборке не меняется")
@@ -5713,7 +5765,7 @@ class Pipeline:
         if ex_drift:
             sys.exit("ОТКАЗ: --rebuild-routing: " + routing.drift_text(ex_drift, self.task))
         try:
-            cand = routing.rebuild_candidate(core, self.cfg, saved, pool)
+            cand = routing.rebuild_candidate(core, self.cfg, saved, pool, preset=pin)
         except RoutingError as e:
             sys.exit(f"ОТКАЗ: --rebuild-routing: кандидат плана не прошёл разрешение: {e}")
         bad = routing.validate_saved_plan(core, cand, {**st, "mode": scenario})
@@ -6014,6 +6066,21 @@ class Pipeline:
         for phase in ("plan", "impl"):
             out += self._members(phase)
         return list(dict.fromkeys(out))
+
+    def _warn_deprecated_mode(self, st: dict) -> None:
+        """Старт НОВОЙ серии в deprecated-режиме (gemini/pair2): одна строка ВНИМАНИЕ в orchestrator.log — не отказ и не блок.
+        «Новая» — исполнитель ещё не закреплён (`_series_is_fresh`); повторный старт до закрепления (прерывание) строку не
+        дублирует: учитывается уже записанная в журнале этой серии (удалённый вручную журнал гарантию не держит)."""
+        if self.mode not in DEPRECATED_MODES or not self._series_is_fresh(st):
+            return
+        try:
+            seen = f"режим {self.mode} deprecated" in (self.task_dir / "orchestrator.log").read_text(
+                encoding="utf-8", errors="replace")
+        except OSError:
+            seen = False
+        if not seen:
+            log(self.task_dir, f"ВНИМАНИЕ: режим {self.mode} deprecated, рекомендуем pair/duo с routing (см. шпаргалку: "
+                               f"docs/CHEATSHEET-CONTROL.md, «Маршрутизация», пресеты)")
 
     def _pin_mode_isolation(self, st: dict) -> None:
         """Записать режим и изоляцию серии в state: следующие запуски (--continue, --resume, сторож,
@@ -6692,6 +6759,7 @@ class Pipeline:
             # guard ДО пина: отказ не должен закрепить isolation=shared — иначе предложенный
             # в сообщении выход `--worktree` упёрся бы в «изоляцию серии сменить нельзя»
             self._shared_parallel_guard(allow_shared_parallel)
+            self._warn_deprecated_mode(st)
             self._pin_mode_isolation(st)
             self._pin_executor_model(st)
             self.log_models(st)
@@ -7939,6 +8007,14 @@ def cmd_init(cfg: dict, args) -> None:
     task_dir = repo / cfg["artifacts_dir"] / args.task
     stf = task_dir / "state.json"
     pins = resolve_mode_flags(args)
+    preset = getattr(args, "preset", None)
+    if preset is not None and not stf.exists():
+        # `init --preset`: имя, форма и конфигурация проверяются ДО создания чего-либо; форму определяет пресет
+        pname, pform, why = resolve_preset_request(cfg, {}, preset=preset, mode=pins.get("mode"))
+        why = why or (preset_early_refusal(cfg, pname, pform) if pname and pform else "")
+        if why:
+            sys.exit(f"ОТКАЗ: {why}")
+        pins = {**pins, "mode": pform}
     # Н2: worktree-серия + каталог артефактов серии, закоммиченный в HEAD, — отказ ДО создания
     # чего-либо (раньше ловилось на `run` уже после создания worktree и ветки)
     try:
@@ -7994,11 +8070,13 @@ def cmd_init(cfg: dict, args) -> None:
         # `run --task X` (и --continue, сторож) идёт в них без повторения флагов
         if pins.get("mode") in ("duo", "pair", *AGY_MODES):
             new_state["mode"] = pins["mode"]
+        if preset is not None:
+            new_state["preset"] = preset            # «мягкий» пин: первый `run` закрепляет его вместе с планом прогона
         if pins.get("isolation"):
             new_state["isolation"] = pins["isolation"]
         save_json(stf, new_state)
-    elif pins:
-        print(f"state.json уже есть — флаги режима/изоляции не применены: передай их в `run --task {args.task}`")
+    elif pins or preset is not None:
+        print(f"state.json уже есть — флаги режима/изоляции/пресета не применены: передай их в `run --task {args.task}`")
     print(f"OK: {task_dir}\nОтредактируй task.md, затем: duo run --task {args.task}")
     if first_series:
         # полевой отчёт 20.11.2026: оператор первой серии не знал, что бриф с граблями уже есть
@@ -8007,6 +8085,25 @@ def cmd_init(cfg: dict, args) -> None:
               f"{docs / 'FIELD-TEST-BRIEF.md'} (бриф полевого прогона: известные находки, правила оператора). "
               f"Серия управляет живым оборудованием (телефон, GPU, порт) — раздел «Серии на живом "
               f"оборудовании» там же: технические запреты `executor_deny`, ресурсы, `duo audit`.")
+
+
+def _run_preset_preflight(cfg: dict, args, pins: dict) -> None:
+    """Родитель `run`: проверки пресета ДО старта detached-ребёнка — отказ виден в терминале, а не только в журнале фона.
+    Флаг/закреплённый пин, серия, конфликты, существование пресета; для новой серии — полная проверка секции routing.
+    Окружение профилей и разрешение моделей — предполёт ребёнка."""
+    preset = getattr(args, "preset", None)
+    td = Path(cfg["repo"]).resolve() / cfg["artifacts_dir"] / args.task
+    try:
+        st0 = load_json(td / "state.json")
+    except (OSError, ValueError):
+        return                                     # серии нет/state битый — это решат прежние проверки run
+    if not isinstance(st0, dict) or (preset is None and not st0.get("preset")):
+        return
+    pname, pform, why = resolve_preset_request(cfg, st0, preset=preset, mode=pins.get("mode"))
+    if not why and pname and pform and Pipeline._series_is_fresh(st0):
+        why = preset_early_refusal(cfg, pname, pform)
+    if why:
+        sys.exit(f"ОТКАЗ: {why}")
 
 
 def resolve_mode_flags(args) -> dict:
@@ -8023,6 +8120,73 @@ def resolve_mode_flags(args) -> dict:
     if getattr(args, "isolation", None):
         out["isolation"] = args.isolation
     return out
+
+
+def resolve_preset_request(cfg: dict, st0: dict, *, preset: str | None, mode: str | None = None,
+                           solo: bool = False) -> tuple[str | None, str | None, str]:
+    """Разбор `--preset` и закреплённого в state пресета → (имя | None, форма pair|duo | None, проблема | ""). К моделям не
+    обращается; исключений и выходов нет — отказ решает вызывающий (cmd_init/cmd_run: sys.exit; Pipeline: sys.exit по явному
+    флагу, иначе причина отказа `run_plan_problem`). `preset is None` — флага не было; `""` — передан пустым (отказ).
+    `mode` — явный `--mode` (None — не передан; `solo` — флаг `--solo`/`--mode solo`).
+      * серия НЕ «свежая» (исполнитель уже работал / план закреплён): есть `run_plan` — флаг обязан совпасть с `state.preset`
+        (закреплена без пресета — отказ), форма = `state.mode`, живой конфиг НЕ читается; нет плана (классическая серия) —
+        флаг применить нельзя: пресет только для НОВОЙ серии;
+      * свежая серия: имя = флаг, иначе закреплённое при `init`; solo — отказ; форма — из блока пресета (preset_lookup);
+        `--mode`, не совпавший с формой, — конфликт."""
+    routing, _core = routing_modules()
+    solo = solo or mode == "solo"
+    pinned = st0.get("preset") if isinstance(st0.get("preset"), str) and st0.get("preset") else None
+    if preset is not None and not routing.PRESET_NAME_RE.fullmatch(preset):
+        avail = routing.preset_names(cfg)
+        listed = f"доступны: {', '.join(avail)}" if avail else "пресетов в конфигурации нет"
+        return None, None, f"--preset {preset!r}: имя пресета — непустая строка из [a-z0-9_-] ({listed})"
+    if not Pipeline._series_is_fresh(st0):
+        if st0.get("run_plan") is None:
+            if preset is not None:
+                return None, None, (f"--preset {preset}: серия уже работала по прежним правилам (исполнитель закреплён, плана "
+                                    f"прогона нет) — пресет применим только к НОВОЙ серии; начни новую серию")
+            return None, None, ""
+        if preset is not None and pinned is None:
+            return None, None, (f"серия закреплена планом прогона БЕЗ пресета: подключить пресет {preset} нельзя — начни новую "
+                                f"серию либо запусти без --preset")
+        if preset is not None and preset != pinned:
+            return None, None, (f"пресет серии закреплён: {pinned}; сменить на {preset} нельзя (назначения закреплены планом "
+                                f"прогона) — начни новую серию либо оставь {pinned}; `--rebuild-routing` пересобирает проверяющих "
+                                f"из ТЕКУЩЕГО блока {pinned}")
+        if pinned is None:
+            return None, None, ""
+        form = st0.get("mode")
+        if solo:
+            return pinned, form, f"--solo несовместим с пресетом {pinned}, на котором закреплена серия"
+        if mode not in (None, form):
+            return pinned, form, (f"--mode {mode} противоречит пресету {pinned}, на котором закреплена серия (форма {form}) — "
+                                  f"запусти без --mode")
+        return pinned, form, ""
+    name = preset if preset is not None else pinned
+    if name is None:
+        return None, None, ""
+    if solo:
+        if preset is not None:
+            return name, None, f"--preset {name} несовместим с --solo: у solo нет проверяющих, пресеты к нему неприменимы"
+        return name, None, (f"серия инициализирована с пресетом {name}; режим solo ему противоречит — запусти без --solo, передай "
+                            f"другой --preset либо `duo reset --task <имя>` и `init` заново")
+    form, why = routing.preset_lookup(cfg, name)
+    if why:
+        return name, None, why
+    if mode not in (None, form):
+        who = f"--preset {name}" if preset is not None else f"пресет {name} (закреплён при `init`)"
+        hint = ("опусти --mode: пресет сам определяет форму" if preset is not None else
+                "запусти без --mode, передай другой --preset либо `duo reset --task <имя>` и `init` заново")
+        return name, form, f"конфликт: --mode {mode}, а форма пресета {name} — {form} ({who}); {hint}"
+    return name, form, ""
+
+
+def preset_early_refusal(cfg: dict, preset: str, form: str) -> str:
+    """Полная проверка секции routing для пресета НОВОЙ серии (то же, что сделает предполёт `run`): текст отказа или "".
+    Нужна `init` и родителю `run` — отказ синхронно в терминале, а не в логе detached-ребёнка."""
+    routing, core = routing_modules()
+    kind, msgs = routing.decide(core, cfg, form, preset=preset)
+    return "ошибки конфигурации routing: " + "; ".join(msgs) if kind != "on" else ""
 
 
 def sup_cfg(cfg: dict) -> dict:
@@ -8347,7 +8511,8 @@ def cmd_status(cfg: dict, args) -> None:
         # машинный вывод для скриптов оператора: РОВНО один JSON-объект, без прозы (полевой прогон
         # 17.11.2026: `json.load` обычного вывода падал на «Extra data» — JSON состояния + текст)
         print(json.dumps({
-            "task": args.task, "phase": st.get("phase"), "mode": st.get("mode"), "isolation": p.isolation,
+            "task": args.task, "phase": st.get("phase"), "mode": st.get("mode"), "preset": st.get("preset"),
+            "isolation": p.isolation,
             "worktree": str(p.work_path) if wt else None,
             "branch": f"{cfg['git']['branch_prefix']}{args.task}" if wt else None,
             "budget": {"spent_usd": round(float(st.get("spent_usd", 0) or 0), 4),
@@ -8384,6 +8549,8 @@ def cmd_status(cfg: dict, args) -> None:
               + " — оплачены, но в бюджет не вошли: реальные траты больше spent_usd")
     wt_note = (f", дерево {p.work_path}, ветка {cfg['git']['branch_prefix']}{args.task}" if wt else "")
     print(f"режим: {st.get('mode') or '— (не записан; будет duo)'}, изоляция: {p.isolation}{wt_note}")
+    if st.get("preset"):
+        print(f"пресет: {st['preset']}")
     pin_note = "" if st.get("executor_model") else " (модель исполнителя ещё не закреплена: по конфигу)"
     if p.run_plan_problem:
         print(f"ВНИМАНИЕ: {p.run_plan_problem}")
@@ -9921,13 +10088,18 @@ def main() -> None:
 
     def add_mode_flags(parser, *, with_solo: bool) -> None:
         parser.add_argument("--mode", choices=sorted(VALID_MODES) if with_solo else ["duo", "pair", *AGY_MODES],
-                            help="режим серии: duo (исполнитель+председатель+дуэт; по умолчанию), "
-                                 "pair (исполнитель+один проверяющий), expert (то же на моделях Antigravity CLI: "
-                                 "см. раздел `expert` в config.json), gemini (Gemini 4 Neon ↔ Gemini 4 Carbon на "
-                                 "том же CLI: раздел `gemini`), pair2 (GLM 5.3 ↔ Gemini 4 Neon на том же CLI: "
-                                 "раздел `pair2`)"
+                            help="форма серии: duo (исполнитель+председатель+дуэт; по умолчанию), "
+                                 "pair (исполнитель+один проверяющий)"
                                  + (", solo (см. --solo)" if with_solo else "")
-                                 + "; записывается в state серии")
+                                 + "; какие модели на ролях — `--preset`. Остальные режимы на Antigravity CLI: "
+                                   "expert (legacy: исполнитель и проверяющий на agy, раздел `expert` в config.json), "
+                                   "gemini (deprecated, не использовать: Gemini 4 Neon ↔ Carbon, раздел `gemini`), "
+                                   "pair2 (deprecated, не использовать: GLM 5.3 ↔ Gemini 4 Neon, раздел `pair2`); "
+                                   "записывается в state серии")
+        parser.add_argument("--preset", metavar="NAME", default=None,
+                            help="пресет маршрутизации (routing.presets машинного слоя): имя связки моделей над формой "
+                                 "pair|duo; форму определяет сам (--mode не нужен, а при противоречии — отказ); "
+                                 "несовместим с --solo; закрепляется в state серии при первом запуске")
         parser.add_argument("--isolation", choices=sorted(VALID_ISOLATIONS),
                             help="shared — общее дерево (по умолчанию), worktree — своя папка и ветка duo/<task> "
                                  "(нужно для параллельных серий); записывается в state серии")
@@ -10095,9 +10267,10 @@ def main() -> None:
                    help="подтверждать неинтерактивно (напр., git init вне репозитория)")
     p.add_argument("--no-register", action="store_true", help="не регистрировать проект в реестре надзора")
     p = sub.add_parser("selftest", help="проверка стека моделей: claude-профиль (по умолчанию) или agy "
-                                         "(--mode expert|gemini|pair2)")
+                                         "(--mode expert [legacy] | gemini | pair2 [deprecated])")
     p.add_argument("--mode", choices=list(AGY_MODES), default=None,
-                   help="expert|gemini|pair2 — проверить стек Antigravity CLI (предполёт, права, квота, пинг обеих моделей)")
+                   help="expert (legacy) | gemini (deprecated) | pair2 (deprecated) — проверить стек Antigravity CLI "
+                        "(предполёт, права, квота, пинг обеих моделей)")
     p = sub.add_parser("dashboard", help="локальная веб-панель: серии (режим, фаза, время, модели, токены, $) и выбор "
                                          "моделей персонажей; отдельный процесс, на серии не влияет")
     p.add_argument("action", choices=["start", "stop", "status", "serve"],
@@ -10143,6 +10316,7 @@ def main() -> None:
         cmd_errata(cfg, args)
     elif args.cmd == "run":
         pins = resolve_mode_flags(args)    # противоречивые флаги — отказ в родителе, не в detached-ребёнке
+        _run_preset_preflight(cfg, args, pins)
         if args.force_continue:
             # Н11: сводка «что принято» — в выводе самой команды, а не только в state.json (detached-
             # ребёнок пишет в файл; родитель до этого молчал про то, ЧТО именно запускается)
@@ -10158,7 +10332,7 @@ def main() -> None:
             run_detached(cfg, args.task)   # pipev1 П1: detached по умолчанию
             return
         Pipeline(cfg, args.task, mode=pins.get("mode"), isolation=pins.get("isolation"),
-                 executor_model=getattr(args, "executor_model", None)).run(
+                 executor_model=getattr(args, "executor_model", None), preset=getattr(args, "preset", None)).run(
             force_continue=args.force_continue, add_budget=args.add_budget, add_iterations=args.add_iterations,
             resume=args.resume, allow_shared_parallel=args.allow_shared_parallel,
             ignore_claims=args.ignore_claims, wait_resources=args.wait_resources,

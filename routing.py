@@ -5,8 +5,9 @@
 `core` — модуль duo_pipeline — аргументом (как agy_transport): тесты грузят оркестратор через importlib.
 
 Что здесь живёт:
-  * конфиг: `routing` (targets → сценарии pair|duo → roles/personas), `profiles` (машинный слой), проверки
-    `routing_problems`/`profiles_problems` — ЛЕНИВЫЕ (load_config исключений не бросает);
+  * конфиг: `routing` (targets → сценарии pair|duo → roles/personas; presets — именованные связки моделей над формой
+    pair|duo, только машинный слой), `profiles` (машинный слой), проверки `routing_problems`/`profiles_problems` —
+    ЛЕНИВЫЕ (load_config исключений не бросает);
   * происхождение: профили запуска routed-серий берутся ТОЛЬКО из снимка машинного слоя `cfg["_machine_launch"]`
     (core.machine_snapshot): проект не подменит claude_bin/claude_config_dir/expert.agy; проектные claude_env_* —
     лишь белый список числовых лимитов (`LIMIT_VARS`);
@@ -59,7 +60,11 @@ DEFAULT_PROFILES = {"codex": "codex"}
 # launch-ключи секции `codex`, которые routed-серии берут ТОЛЬКО из снимка машинного слоя (как expert.agy)
 CODEX_LAUNCH_KEYS = ("command", "reviewer_args")
 TARGET_KEYS = ("profile", "model", "effort", "style")
-ROUTING_KEYS = ("version", "enabled", "targets", *SCENARIOS)
+ROUTING_KEYS = ("version", "enabled", "targets", "presets", *SCENARIOS)
+# именованные пресеты (`routing.presets`): имя над формой pair|duo, называющее связку моделей на ролях. Только машинный слой:
+# load_config вырезает `routing.presets` проектного `.duo/config.json` и ставит этот служебный маркер (ошибка валидации)
+PRESET_NAME_RE = re.compile(r"[a-z0-9_-]+")
+PRESETS_PROJECT_KEY = "_routing_presets_project"
 ROUTING_LOG_NAME = "_routing.jsonl"
 
 
@@ -285,6 +290,148 @@ def claude_env_forbidden(pcfg: dict) -> list[str]:
 # --- проверка секции routing -----------------------------------------------------------------------------------
 
 
+def _block_problems(core, cfg: dict, where: str, form: str, block: dict, targets, kinds: dict,
+                    *, allow_personas: bool = True) -> list[str]:
+    """Ошибки блока назначений формы `form` (pair|duo): слот сценария `routing.pair|duo` либо пресет `routing.presets.<имя>`.
+    Правила общие: ключи roles/personas, обязательные роли формы, исполнитель не на reviewer-only драйвере, персоны формы,
+    цели из routing.targets, у duo — стиль цели только persona. `allow_personas=False` (pair-пресет): ключ `personas` — ошибка."""
+    bad: list[str] = []
+    keys = ("roles", "personas") if allow_personas else ("roles",)
+    for k in block:
+        if k not in keys:
+            bad.append(f"{where}.{k}: неизвестный ключ (допустимы {', '.join(keys)})")
+    roles = block.get("roles")
+    if not isinstance(roles, dict):
+        bad.append(f"{where}.roles обязателен: {{executor, reviewer" + (", chairman" if form == "duo" else "") + "}")
+        roles = {}
+    for k in roles:
+        if k not in ("executor", "reviewer", "chairman"):
+            bad.append(f"{where}.roles.{k}: неизвестная роль (executor|reviewer|chairman)")
+    need = ("executor", "reviewer", "chairman") if form == "duo" else ("executor", "reviewer")
+    for role in need:
+        if not _non_empty_str(roles.get(role)):
+            bad.append(f"{where}.roles.{role} обязателен")
+    used: dict[str, str] = {}
+    for role in ("executor", "reviewer", "chairman"):
+        tname = roles.get(role)
+        if tname is None or not _non_empty_str(tname):
+            continue
+        if isinstance(targets, dict) and tname not in targets:
+            bad.append(f"{where}.roles.{role}: цель {tname!r} не описана в routing.targets")
+        else:
+            used[f"roles.{role}"] = tname
+            tgt = targets.get(tname) if isinstance(targets, dict) else None
+            drv = kinds.get(tgt.get("profile")) if isinstance(tgt, dict) and isinstance(tgt.get("profile"), str) else None
+            if role == "executor" and drv in REVIEWER_ONLY_DRIVERS:
+                bad.append(f"{where}.roles.executor: цель {tname!r} на драйвере {drv} — роль исполнителя для {drv} "
+                           f"не поддерживается (только проверяющий/председатель)")
+    personas = block.get("personas", {}) if allow_personas else {}
+    if not isinstance(personas, dict):
+        bad.append(f"{where}.personas должен быть объектом {{персона: цель}}")
+        personas = {}
+    allowed = scenario_personas(core, cfg, form)
+    for pname, tname in personas.items():
+        if pname not in allowed:
+            bad.append(f"{where}.personas.{pname}: такой персоны нет в сценарии (участники: {', '.join(allowed)})")
+        elif not _non_empty_str(tname) or (isinstance(targets, dict) and tname not in targets):
+            bad.append(f"{where}.personas.{pname}: цель {tname!r} не описана в routing.targets")
+        else:
+            used[f"personas.{pname}"] = tname
+    if form == "duo":
+        for slot, tname in used.items():
+            if isinstance(targets, dict) and isinstance(targets.get(tname), dict) \
+                    and targets[tname].get("style", "persona") != "persona":
+                bad.append(f"{where}.{slot}: цель {tname!r} со style={targets[tname]['style']} — стиль допустим "
+                           f"только у проверяющего сценария pair")
+    return bad
+
+
+# --- пресеты: имя над формой pair|duo, называющее связку моделей на ролях -----------------------------------------
+
+
+def preset_form(block) -> str | None:
+    """Форма пресета выводится из блока (отдельного ключа нет): есть `roles.chairman` — duo, иначе pair. None — блок не объект
+    либо `roles` не объект (диагностику даёт вызывающий; исключений нет)."""
+    roles = block.get("roles") if isinstance(block, dict) else None
+    if not isinstance(roles, dict):
+        return None
+    return "duo" if "chairman" in roles else "pair"
+
+
+def preset_names(cfg: dict) -> list[str]:
+    """Имена пресетов машинного слоя (отсортированы); нет секции/ключа/не объект — пусто."""
+    r = cfg.get("routing") if isinstance(cfg.get("routing"), dict) else {}
+    p = r.get("presets")
+    return sorted(str(k) for k in p) if isinstance(p, dict) else []
+
+
+def project_presets_problem(cfg: dict) -> str:
+    """Текст ошибки, если проектный `.duo/config.json` пытался задать `routing.presets` (load_config вырезал ключ и оставил
+    маркер); пусто — не пытался. Маркер истинен по самому наличию ключа (в т.ч. `{}`, null, не объект)."""
+    mark = cfg.get(PRESETS_PROJECT_KEY)
+    if not mark:
+        return ""
+    names = mark.get("names") if isinstance(mark, dict) else None
+    shown = f" (найдены: {', '.join(names)})" if names else ""
+    return (f"routing.presets: пресеты — машинный слой (config.json инструмента или ${{XDG_CONFIG_HOME:-~/.config}}/duo-pipeline/"
+            f"config.json); в проектном .duo/config.json они не действуют{shown} — перенеси их в машинный слой")
+
+
+def _presets_problems(core, cfg: dict, r: dict, targets, kinds: dict) -> list[str]:
+    """Ошибки `routing.presets` (и проектного маркера): объект; имена по шаблону; каждый блок — правилами блока сценария своей
+    формы (pair-пресет без `personas`)."""
+    bad: list[str] = []
+    mark = project_presets_problem(cfg)
+    if mark:
+        bad.append(mark)
+    if "presets" not in r:
+        return bad
+    presets = r["presets"]
+    if not isinstance(presets, dict):
+        return [*bad, f"routing.presets должен быть объектом {{имя: {{roles, personas}}}} (получено {type(presets).__name__})"]
+    for name, block in presets.items():
+        where = f"routing.presets.{name}"
+        if not isinstance(name, str) or not PRESET_NAME_RE.fullmatch(name):
+            bad.append(f"{where}: имя пресета должно быть непустой строкой из [a-z0-9_-]")
+        if not isinstance(block, dict):
+            bad.append(f"{where} должен быть объектом {{roles, personas}}")
+            continue
+        form = preset_form(block)
+        if form is None:
+            bad.append(f"{where}.roles обязателен: объект {{executor, reviewer[, chairman]}} (форма пресета: есть roles.chairman — duo, "
+                       f"иначе pair)")
+            continue
+        if form == "pair" and "personas" in block:
+            bad.append(f"{where}.personas: персоны допустимы только в duo-пресете — добавь roles.chairman (duo) либо убери "
+                       f"personas (pair: проверяющий один)")
+            block = {k: v for k, v in block.items() if k != "personas"}              # одна ошибка на ключ, не две
+        bad += _block_problems(core, cfg, where, form, block, targets, kinds, allow_personas=form == "duo")
+    return bad
+
+
+def preset_lookup(cfg: dict, name) -> tuple[str | None, str]:
+    """Пресет `name` в конфиге: (форма pair|duo, "") либо (None, причина отказа). Без обращения к моделям. Первым проверяется
+    проектный слой (пресеты — только машинный слой), затем секция/enabled/имя/блок; полную валидацию делает routing_problems."""
+    mark = project_presets_problem(cfg)
+    if mark:
+        return None, mark
+    r = cfg.get("routing") if "routing" in cfg else {}
+    if not isinstance(r, dict) or not r:
+        return None, (f"пресет {name!r}: секция routing не задана — пресеты описываются в машинном слое "
+                      f"(routing.targets + routing.presets)")
+    if r.get("enabled") is False:
+        return None, f"пресет {name!r}: routing.enabled=false — маршрутизация выключена"
+    avail = preset_names(cfg)
+    if not isinstance(name, str) or not PRESET_NAME_RE.fullmatch(name) or name not in avail:
+        listed = f"доступны: {', '.join(avail)}" if avail else "в routing.presets пресетов нет"
+        return None, f"пресет {name!r} не найден ({listed})"
+    block = r["presets"][name]
+    form = preset_form(block)
+    if form is None:
+        return None, f"пресет {name!r}: блок должен быть объектом с roles (объект {{executor, reviewer[, chairman]}})"
+    return form, ""
+
+
 def routing_problems(core, cfg: dict) -> list[str]:
     """Ошибки секции `routing` (все списком; ленивая проверка — load_config исключений не бросает)."""
     r = cfg.get("routing")
@@ -354,61 +501,35 @@ def routing_problems(core, cfg: dict) -> list[str]:
         if not isinstance(block, dict):
             bad.append(f"{where} должен быть объектом {{roles, personas}}")
             continue
-        for k in block:
-            if k not in ("roles", "personas"):
-                bad.append(f"{where}.{k}: неизвестный ключ (допустимы roles, personas)")
-        roles = block.get("roles")
-        if not isinstance(roles, dict):
-            bad.append(f"{where}.roles обязателен: {{executor, reviewer" + (", chairman" if sc == "duo" else "") + "}")
-            roles = {}
-        for k in roles:
-            if k not in ("executor", "reviewer", "chairman"):
-                bad.append(f"{where}.roles.{k}: неизвестная роль (executor|reviewer|chairman)")
-        need = ("executor", "reviewer", "chairman") if sc == "duo" else ("executor", "reviewer")
-        for role in need:
-            if not _non_empty_str(roles.get(role)):
-                bad.append(f"{where}.roles.{role} обязателен")
-        used: dict[str, str] = {}
-        for role in ("executor", "reviewer", "chairman"):
-            tname = roles.get(role)
-            if tname is None or not _non_empty_str(tname):
-                continue
-            if isinstance(targets, dict) and tname not in targets:
-                bad.append(f"{where}.roles.{role}: цель {tname!r} не описана в routing.targets")
-            else:
-                used[f"roles.{role}"] = tname
-                tgt = targets.get(tname) if isinstance(targets, dict) else None
-                drv = kinds.get(tgt.get("profile")) if isinstance(tgt, dict) and isinstance(tgt.get("profile"), str) else None
-                if role == "executor" and drv in REVIEWER_ONLY_DRIVERS:
-                    bad.append(f"{where}.roles.executor: цель {tname!r} на драйвере {drv} — роль исполнителя для {drv} "
-                               f"не поддерживается (только проверяющий/председатель)")
-        personas = block.get("personas", {})
-        if not isinstance(personas, dict):
-            bad.append(f"{where}.personas должен быть объектом {{персона: цель}}")
-            personas = {}
-        allowed = scenario_personas(core, cfg, sc)
-        for pname, tname in personas.items():
-            if pname not in allowed:
-                bad.append(f"{where}.personas.{pname}: такой персоны нет в сценарии (участники: {', '.join(allowed)})")
-            elif not _non_empty_str(tname) or (isinstance(targets, dict) and tname not in targets):
-                bad.append(f"{where}.personas.{pname}: цель {tname!r} не описана в routing.targets")
-            else:
-                used[f"personas.{pname}"] = tname
-        if sc == "duo":
-            for slot, tname in used.items():
-                if isinstance(targets, dict) and isinstance(targets.get(tname), dict) \
-                        and targets[tname].get("style", "persona") != "persona":
-                    bad.append(f"{where}.{slot}: цель {tname!r} со style={targets[tname]['style']} — стиль допустим "
-                               f"только у проверяющего сценария pair")
+        bad += _block_problems(core, cfg, where, sc, block, targets, kinds)
+    bad += _presets_problems(core, cfg, r, targets, kinds)
     return bad
 
 
-def decide(core, cfg: dict, mode: str) -> tuple[str, list[str]]:
+def decide(core, cfg: dict, mode: str, preset: str | None = None) -> tuple[str, list[str]]:
     """Маршрут НОВОЙ серии режима `mode`: ("off", []) — прежние правила; ("note", [строка]) — секция валидна, но блока
     сценария нет (прежние правила + строка в лог); ("on", []) — маршрутизация; ("error", [проблемы]) — отказ
-    предполёта. Выбор маршрута и проверка конфигурации — разные шаги: ошибка в секции НЕ превращается в legacy."""
+    предполёта. Выбор маршрута и проверка конфигурации — разные шаги: ошибка в секции НЕ превращается в legacy.
+    `preset` (имя; `""` — тоже запрошен): пресет задан явно — никакого отката на прежние правила: пустой/выключенный routing,
+    ошибки секции, неизвестное имя и форма пресета, не совпавшая с `mode`, — отказ; иначе ("on", []) (блок берёт build_plan).
+    Проектный `routing.presets` (маркер load_config) — отказ для любой новой серии pair|duo."""
+    if preset is not None:
+        if mode not in SCENARIOS:
+            return "error", [f"пресет {preset!r} применим только к форме pair|duo (режим {mode})"]
+        form, why = preset_lookup(cfg, preset)
+        if why:
+            return "error", [why]
+        problems = routing_problems(core, cfg)
+        if problems:
+            return "error", problems
+        if form != mode:
+            return "error", [f"пресет {preset!r} имеет форму {form}, а режим серии {mode}"]
+        return "on", []
     if mode not in SCENARIOS:
         return "off", []
+    mark = project_presets_problem(cfg)
+    if mark:
+        return "error", [mark]
     r = cfg["routing"] if "routing" in cfg else {}          # ключа нет (cfg из теста/старый) — как пустая секция
     if not isinstance(r, dict):
         return "error", [f"routing должен быть объектом (получено {type(r).__name__})"]
@@ -431,10 +552,13 @@ def assignment_key_order(personas: list[str]) -> list[str]:
     return ["executor", "chairman", *(f"reviewer:{p}" for p in personas)]
 
 
-def build_plan(core, cfg: dict, scenario: str, *, executor_flag: str = "", now: str | None = None) -> dict:
-    """План прогона в памяти (без разрешения идентичностей — это resolve_plan). Конфиг уже проверен routing_problems."""
+def build_plan(core, cfg: dict, scenario: str, *, executor_flag: str = "", now: str | None = None,
+               preset: str | None = None) -> dict:
+    """План прогона в памяти (без разрешения идентичностей — это resolve_plan). Конфиг уже проверен routing_problems.
+    `preset` — имя пресета: блок берётся из `routing.presets[имя]` (форма обязана совпасть со `scenario`), а имя пишется в план
+    (информационное поле `preset`; scenario остаётся pair|duo). Без пресета — блок слота `routing.<scenario>`."""
     r = cfg["routing"]
-    block = r[scenario]
+    block = r["presets"][preset] if preset is not None else r[scenario]
     roles = block["roles"]
     pmap = block.get("personas") or {}
     targets = r["targets"]
@@ -468,8 +592,11 @@ def build_plan(core, cfg: dict, scenario: str, *, executor_flag: str = "", now: 
         access["agy_reviewer"] = level if level in ACCESS_LEVELS else "files"
     if any(a["driver"] == "codex" for k, a in asg.items() if k != "executor"):
         access["codex_reviewer"] = _codex_transport(core).REVIEWER_ACCESS      # константа адаптера: не настраивается
-    return {"version": PLAN_VERSION, "scenario": scenario, "created": now or datetime.now().isoformat(timespec="seconds"),
+    plan = {"version": PLAN_VERSION, "scenario": scenario, "created": now or datetime.now().isoformat(timespec="seconds"),
             "templates": {"prompt_rev": core.PROMPT_TEMPLATE_REV}, "access": access, "assignments": asg}
+    if preset is not None:
+        plan["preset"] = preset
+    return plan
 
 
 def claude_identity(core, pcfg: dict, model: str) -> tuple[dict | None, str]:
@@ -800,11 +927,11 @@ def drift_text(items: list[dict], task: str) -> str:
     return " | ".join(parts)
 
 
-def rebuild_candidate(core, cfg: dict, saved: dict, pool: DriverPool) -> dict:
+def rebuild_candidate(core, cfg: dict, saved: dict, pool: DriverPool, *, preset: str | None = None) -> dict:
     """Кандидат нового плана для `--rebuild-routing`: проверяющие и председатель — из ТЕКУЩЕГО конфига (секция уже
-    проверена), исполнитель переносится как есть (его сессия закреплена; ни пересборки, ни перерезолва). Идентичности
-    кандидата разрешаются здесь же (RoutingError — state не тронут)."""
-    cand = build_plan(core, cfg, saved["scenario"])
+    проверена; серия на пресете — из ТЕКУЩЕГО блока закреплённого пресета `preset`), исполнитель переносится как есть (его
+    сессия закреплена; ни пересборки, ни перерезолва). Идентичности кандидата разрешаются здесь же (RoutingError — state не тронут)."""
+    cand = build_plan(core, cfg, saved["scenario"], preset=preset)
     cand["assignments"]["executor"] = copy.deepcopy(saved["assignments"]["executor"])
     todo = {k: a for k, a in cand["assignments"].items() if k != "executor"}
     tmp = {"assignments": todo}
