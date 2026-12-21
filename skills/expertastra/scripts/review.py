@@ -34,7 +34,9 @@ STAGES = {
 границы для гарантий автора. Нельзя сужать требования владельца. Если для
 приёмки необходимо решить противоречие, укажи в missing тип decision.
 Отдели обязательный результат от средства проверки. Не превращай пример
-теста или реализации в дополнительное требование. Ищи упрощения.""",
+теста или реализации в дополнительное требование. Если описание отстало от
+обязательной части, объедини противоречия в одну находку со списком мест.
+При однозначном действующем решении это замечание к тексту. Ищи упрощения.""",
     "implementation": """Проверь фактический код, тесты и утверждения отчёта по заданию
 и действующему плану. Ищи регрессии, неисполненные требования, заглушки, ошибки
 на стыках. Проверь текущую версию. Укажи минимальную достаточную правку
@@ -56,6 +58,10 @@ PROMPT = """Отвечай по-русски одним JSON по выданно
 RULES = """Ты независимый рецензент. Вердикт и тяжесть вычислит программа.
 Для каждой находки укажи место, нарушенный критерий с источником, воспроизводимый
 сценарий, наблюдаемое доказательство, ущерб и проверяемое исправление.
+В repro для реализации укажи команду или вход, фактический и ожидаемый
+результаты, для плана — шаги и конкретное следствие. Для обязательной поставки
+укажи проверку отсутствия или несоответствия. Без такого основания верни
+пустую строку. Отсутствие дополнительного теста не воспроизводит дефект.
 impact: contract — нарушение обязательного условия, data_loss — порча или потеря
 данных, core — отказ основной функции, minor — прочая ошибка, polish — улучшение.
 Сначала установи основание basis независимо от impact.
@@ -122,6 +128,7 @@ FINDING = obj(
     place=TEXT,
     requirement_ref=TEXT,
     scenario=TEXT,
+    repro=TEXT,
     evidence=TEXT,
     consequence=TEXT,
     remedy=TEXT,
@@ -183,7 +190,7 @@ def validate(value, schema, path="response"):
             raise ValueError(f"{path} — нужен логический тип")
     elif (
         not isinstance(value, str)
-        or not value.strip()
+        or (not value.strip() and not path.endswith(".repro"))
         or ("enum" in schema and value not in schema["enum"])
     ):
         raise ValueError(f"{path} — недопустимое значение")
@@ -206,7 +213,7 @@ def severity(finding):
     return "S1" if reach == "routine" else "S2"
 
 
-def assess(answer, schema, nonce, previous):
+def assess(answer, schema, nonce, previous, advisory=()):
     validate(answer, schema)
     if schema is ADVICE:
         # Уточнения влияют на выбор, но не мешают получить условный совет.
@@ -219,7 +226,7 @@ def assess(answer, schema, nonce, previous):
     if answer["materials_end_nonce"] != nonce or TRUNCATED.search(
         json.dumps(answer, ensure_ascii=False)
     ):
-        answer["missing"].append("Возможное усечение, проверьте конец материалов")
+        raise Truncated("возможное усечение или неверный маркер конца материалов")
     if not answer["scope_checked"] and not answer["missing"]:
         raise ValueError("не указан охват")
     if schema is ADVICE:
@@ -238,7 +245,9 @@ def assess(answer, schema, nonce, previous):
             raise ValueError("неверный ID или происхождение находки")
         seen.add(key)
         item["severity"] = severity(item)
-        if key in previous and item["severity"] in {"S3", "S4"}:
+        if item["severity"] in {"S1", "S2"} and not item["repro"].strip():
+            item.update(capped=True, claimed_severity=item["severity"], severity="S3")
+        if key in previous and (item["severity"] in {"S3", "S4"} or item["severity"] in advisory):
             answer["missing"].append(f"{key} — обоснуйте снятие блокера в resolved")
     for item in answer["resolved"]:
         key = item["id"]
@@ -250,9 +259,8 @@ def assess(answer, schema, nonce, previous):
         answer["missing"].append("Нет решения по ID " + ", ".join(sorted(previous - seen)))
     if answer["missing"]:
         return "INCOMPLETE"
-    return (
-        "BLOCKED" if any(f["severity"] in {"S1", "S2"} for f in answer["findings"]) else "APPROVED"
-    )
+    blocking = {"S1", "S2"} - set(advisory)
+    return "BLOCKED" if any(f["severity"] in blocking for f in answer["findings"]) else "APPROVED"
 
 
 def run_cli(command, args, data, directory, timeout):
@@ -385,7 +393,12 @@ def prepare(
     elif part != "full":
         rules += f"\nТвоя область — {part}. Проверяй локальные критерии. Стыки и общие проверки относятся к integration. Не запрашивай соседний модуль при достаточном интерфейсе."
     if repeat and not closing:
-        rules += "\nПовтор. Сначала прежние ID и последствия диффа. По остальной версии сообщи только новые доказанные S1/S2 и критические пробелы. Не расширяй список улучшений."
+        rules += (
+            "\nПовтор. Сверь раздел «Изменения с прошлого круга», прежние ID, запросы "
+            "контекста и последствия правок. origin=new допустим только в изменённых "
+            "зонах. Вне них сообщи только критические пробелы проверки в missing. "
+            "Учитывай регрессии на стыках как fix_regression. Не расширяй список улучшений."
+        )
     if closing:
         rules += "\nЗакрывающий раунд. Проверь прежние ID, последствия правок и все S1/S2. Не ищи новые S3/S4."
     if prior:
@@ -449,40 +462,134 @@ def packages(args, request):
 
 
 def aggregate(reports):
-    statuses = {row["verdict"] for row in reports}
+    statuses = {row["verdict"] for row in reports} - {"NO_SIGNAL"}
+    if not statuses:
+        return "INCOMPLETE"
     return next(v for v in ("INCOMPLETE", "BLOCKED", "ADVISED", "APPROVED") if v in statuses)
 
 
+def policy(args):
+    levels, ref = getattr(args, "advisory", None), getattr(args, "advisory_ref", None)
+    if levels is None and ref is None:
+        return None
+    if not args.journal or not levels or not ref or not ref.strip():
+        raise ValueError("нужны --journal, --advisory и --advisory-ref с решением владельца")
+    selected = {level.strip() for level in levels.split(",")}
+    if not selected <= {"S1", "S2"}:
+        raise ValueError("--advisory принимает только S1, S2 или S1,S2")
+    return {"levels": sorted(selected), "ref": ref.strip()}
+
+
+def open_ids(items):
+    return {(part, f["id"]) for part, findings in items.items() for f in findings}
+
+
+def workload(row):
+    # Текстовые missing старых журналов не имеют ID. Сохраняем даже дубли.
+    tasks = {("id", part, key) for part, key in open_ids(row["open"])}
+    for report in row["reports"]:
+        seen = {}
+        for gap in report["missing"]:
+            seen[gap] = seen.get(gap, 0) + 1
+            tasks.add(("gap", report["part"], report["expert"], gap, seen[gap]))
+    return tasks
+
+
 def convergence(rows):
-    return [
-        dict(
-            round=attempt,
-            verdict=row["verdict"],
-            counts=row["counts"],
-            closed=row.get("closed_ids", []),
-            open={part: [f["id"] for f in items] for part, items in row["open"].items()},
-            regressions=sum(
-                f["origin"] == "fix_regression"
-                for report in row["reports"]
-                for f in report.get("findings", [])
-            ),
+    progress = []
+    previous = None
+    streak = 0
+    for row in rows:
+        if row.get("transport_only"):
+            continue
+        current = workload(row)
+        added = current - (previous or set())
+        removed = (previous or set()) - current
+        stalled = previous is not None and bool(current) and len(current) >= len(previous)
+        streak = streak + 1 if stalled else 0
+        progress.append(
+            dict(
+                round=row["round"],
+                verdict=row["verdict"],
+                counts=row["counts"],
+                closed=row.get("closed_ids", []),
+                open={part: [f["id"] for f in items] for part, items in row["open"].items()},
+                workload=len(current),
+                added=sorted(added),
+                removed=sorted(removed),
+                churn=previous is not None and bool(current) and len(added) >= len(removed),
+                stalled=stalled,
+                stagnant_rounds=streak,
+                advisory_open=row.get("advisory_open", []),
+                regressions=sum(
+                    f["origin"] == "fix_regression"
+                    for report in row["reports"]
+                    for f in report.get("findings", [])
+                ),
+            )
         )
-        for attempt, row in enumerate(rows, 1)
-    ]
+        previous = current
+    return progress
 
 
 def stop_reason(history, stage):
-    if not history:
+    if not history or history[-1].get("next_action") == "retry_transport":
         return None
     if history[-1]["closing"]:
         return "Закрывающий раунд уже проведён"
-    if len(history) >= BUDGET[stage]:
+    if history[-1].get("transport_only"):
+        return "Транспорт нестабилен, проверка не состоялась"
+    progress = convergence(history)
+    if progress and progress[-1]["stagnant_rounds"] >= 2:
+        reason = "Цикл доработок не сходится — правки не сокращают список открытых проблем"
+        if all(item["churn"] and item["added"] for item in progress[-2:]):
+            reason += ". Нужен структурный выбор вместо очередной заплатки"
+        return reason
+    if len(progress) >= BUDGET[stage]:
         return "Исчерпан бюджет попыток"
-    if history[-1]["stalled"]:
-        return "Прежние блокеры не закрыты или правки породили новые без сокращения списка"
-    if len(history) >= 2 and all(r["verdict"] == "INCOMPLETE" for r in history[-2:]):
-        return "Две неполные проверки подряд"
     return None
+
+
+def collect_findings(reports, previous, number, levels):
+    remaining = {}
+    counts = dict.fromkeys(("S1", "S2", "S3", "S4"), 0)
+    advisory_open = []
+    missing = []
+    for report in reports:
+        part, name = report["part"], report["expert"]
+        missing.extend(report["missing"])
+        for f in report.get("findings", []):
+            level = f["severity"]
+            counts[level] += 1
+            identifier = f["id"] if f["origin"] == "repeat" else f"{number}-{name}-{f['id']}"
+            if f.get("capped"):
+                missing.append(
+                    f"{part}/{identifier} — заявлен {f['claimed_severity']} без воспроизводимого основания"
+                )
+            if level in levels:
+                advisory_open.append(
+                    dict(part=part, expert=name, id=identifier, severity=level, repro=f["repro"])
+                )
+            elif level in {"S1", "S2"}:
+                pending = remaining.setdefault(part, [])
+                if not any(item["id"] == identifier for item in pending):
+                    pending.append({**f, "id": identifier})
+
+    # Чужой сбой не отменяет закрытие другой части. Внутри части ни один
+    # прежний блокер не исчезает из-за неполного или отсутствующего ответа.
+    incomplete = {r["part"] for r in reports if r["verdict"] in {"INCOMPLETE", "NO_SIGNAL"}}
+    new = open_ids(remaining)
+    for part in sorted(incomplete):
+        for f in previous.get(part, []):
+            if (part, f["id"]) not in new:
+                remaining.setdefault(part, []).append(f)
+    return dict(
+        open=remaining,
+        closed_ids=sorted(open_ids(previous) - open_ids(remaining)),
+        counts=counts,
+        advisory_open=advisory_open,
+        missing=missing,
+    )
 
 
 def run_round(args, request, history):
@@ -491,24 +598,44 @@ def run_round(args, request, history):
     if advice and (args.journal or args.owner_closing):
         raise ValueError("консультация независима от журнала ревью")
     parts = packages(args, request)
-    identity = dict(stage=args.stage, experts=experts, parts=list(parts))
-    if any(row["identity"] != identity for row in history):
-        raise ValueError("нельзя менять этап, состав экспертов или частей в журнале")
+    advisory = policy(args)
+    levels = advisory["levels"] if advisory else ()
+    identity = dict(stage=args.stage, experts=experts, parts=list(parts), advisory=advisory)
+    if any({"advisory": None, **row["identity"]} != identity for row in history):
+        raise ValueError("нельзя менять этап, экспертов, части или политику advisory в журнале")
     closing = args.owner_closing is not None
     if closing and (not args.owner_closing.strip() or not history):
         raise ValueError("нужны предыдущая попытка и ссылка на решение владельца")
+    pending = (
+        history[-1] if history and history[-1].get("next_action") == "retry_transport" else None
+    )
+    if pending and pending["closing"] != args.owner_closing:
+        raise ValueError("при повторе транспорта нельзя менять решение о закрывающем раунде")
     reason = stop_reason(history, args.stage)
     if reason and (not closing or history[-1]["closing"]):
+        progress = convergence(history)
         return dict(
             verdict="ESCALATE",
             reason=reason,
             next_action="stop_owner",
-            convergence=convergence(history),
-            rounds=len(history),
+            convergence=progress,
+            rounds=len(progress),
             open=history[-1]["open"],
+            advisory_open=history[-1].get("advisory_open", []),
+            not_verified=history[-1].get("not_verified", []),
         )
-    previous = history[-1]["open"] if history else {}
-    prior_reports = history[-1]["reports"] if history else []
+    # Повтор восстанавливает входное состояние того же логического раунда.
+    content = [row for row in history if not row.get("transport_only")]
+    previous = content[-1]["open"] if content else {}
+    prior_reports = content[-1]["reports"] if content else []
+    hashes = {key: hashlib.sha256(material.encode()).hexdigest() for key, material in parts.items()}
+    cached = {}
+    if pending:
+        for report in pending["reports"]:
+            if hashes[report["part"]] != report["sha256"]:
+                raise ValueError("для retry_transport нужен тот же пакет материалов")
+            if report["verdict"] != "NO_SIGNAL":
+                cached[report["part"], report["expert"]] = report
     schema = ADVICE if advice else SCHEMA
     prepared = {}
     for key, material in parts.items():
@@ -527,7 +654,7 @@ def run_round(args, request, history):
             closing,
             args.neon_input,
             key,
-            bool(history),
+            bool(content),
             gaps,
         )
 
@@ -540,21 +667,25 @@ def run_round(args, request, history):
                     file_bytes=len(body.encode()) if name == "expertneon" and body else 0,
                 )
                 for name in experts
+                if (key, name) not in cached
             }
         return dict(preflight=True, identity=identity, sizes=sizes)
 
     reports = []
-    remaining = {}
-    counts = dict.fromkeys(("S1", "S2", "S3", "S4"), 0)
     for key, (direct, neon, body, nonce) in prepared.items():
         previous_ids = {f["id"] for f in previous.get(key, [])}
         for name in experts:
+            if (key, name) in cached:
+                reports.append(cached[key, name])
+                continue
             via_file = name == "expertneon" and body is not None
-            with TemporaryDirectory(prefix=f"{name}-") as tmp:
-                directory = Path(tmp)
-                if via_file:
-                    (directory / "materials.md").write_text(body, encoding="utf-8")
-                try:
+            phase = "prepare"
+            try:
+                with TemporaryDirectory(prefix=f"{name}-") as tmp:
+                    directory = Path(tmp)
+                    if via_file:
+                        (directory / "materials.md").write_text(body, encoding="utf-8")
+                    phase = "call"
                     answer = EXPERTS[name](
                         neon if via_file else direct,
                         directory,
@@ -562,72 +693,70 @@ def run_round(args, request, history):
                         timeout=args.timeout,
                         **({"read_materials": True} if via_file else {}),
                     )
-                    verdict = assess(answer, schema, nonce, previous_ids)
-                except Truncated as exc:
-                    verdict = "INCOMPLETE"
-                    answer = {"missing": [str(exc)], "scope_checked": []}
-                except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-                    if len(experts) == len(parts) == 1:
-                        raise
-                    # Сбой одного вызова не должен терять находки других участников.
-                    verdict = "INCOMPLETE"
-                    answer = {
-                        "missing": [f"Не получен проверяемый ответ ({type(exc).__name__})"],
-                        "scope_checked": [],
-                    }
+                    phase = "validation"
+                    verdict = assess(answer, schema, nonce, previous_ids, levels)
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                # Не сохраняем stderr, команды или содержимое пакета в сообщении ошибки.
+                verdict = "NO_SIGNAL"
+                answer = dict(
+                    transport_failure=True,
+                    error_type=type(exc).__name__,
+                    failure_stage=phase,
+                    missing=[],
+                    scope_checked=[],
+                    not_verified=[key],
+                )
             reports.append(
                 dict(
                     part=key,
                     expert=name,
                     verdict=verdict,
                     via_file=via_file,
-                    sha256=hashlib.sha256(parts[key].encode()).hexdigest(),
+                    sha256=hashes[key],
                     **answer,
                 )
             )
-            for f in answer.get("findings", []):
-                counts[f["severity"]] += 1
-                if f["severity"] in {"S1", "S2"}:
-                    # Новые локальные ID двух экспертов могут совпасть.
-                    identifier = (
-                        f["id"]
-                        if f["origin"] == "repeat"
-                        else f"{len(history) + 1}-{name}-{f['id']}"
-                    )
-                    pending = remaining.setdefault(key, [])
-                    if not any(item["id"] == identifier for item in pending):
-                        pending.append({**f, "id": identifier})
 
     verdict = aggregate(reports)
-    result = dict(identity=identity, verdict=verdict, reports=reports)
-    if not advice:
-        old = {(key, f["id"]) for key, items in previous.items() for f in items}
-        new = {(key, f["id"]) for key, items in remaining.items() for f in items}
-        # Полная часть закрывает свои ID даже при сбое другой части. Внутри
-        # одной части требуется согласие всех экспертов по каждому прежнему ID.
-        incomplete_parts = {r["part"] for r in reports if r["verdict"] == "INCOMPLETE"}
-        for key in incomplete_parts:
-            for f in previous.get(key, []):
-                if (key, f["id"]) not in new:
-                    remaining.setdefault(key, []).append(f)
-                    new.add((key, f["id"]))
-        closed = old - new
-        regression = any(
-            f["origin"] == "fix_regression" for items in remaining.values() for f in items
-        )
-        stalled = bool(
-            old and verdict == "BLOCKED" and (not closed or (regression and len(new) >= len(old)))
-        )
-        result.update(
-            round=len(history) + 1,
-            counts=counts,
-            stalled=stalled,
-            closed_ids=sorted(closed),
-            closing=args.owner_closing,
-            open=remaining,
-        )
-        rows = [*history, result]
-        result["convergence"] = convergence(rows)
+    failures = [
+        dict(part=r["part"], expert=r["expert"], error_type=r["error_type"])
+        for r in reports
+        if r["verdict"] == "NO_SIGNAL"
+    ]
+    result = dict(identity=identity, verdict=verdict, reports=reports, not_verified=failures)
+    if advice:
+        if failures:
+            result["verdict"] = "INCOMPLETE"
+        return result
+
+    number = len(content) + 1
+    result.update(
+        round=number,
+        closing=args.owner_closing,
+        transport_retry=bool(pending),
+        **collect_findings(reports, previous, number, levels),
+    )
+    covered = {r["part"] for r in reports if r["verdict"] != "NO_SIGNAL"}
+    needs_retry = bool(failures) and (not covered or verdict == "APPROVED")
+    can_retry = (
+        needs_retry and not pending and not any(row.get("transport_retry") for row in history)
+    )
+    # Промежуточное одобрение коллеги видно, но код 0 до повтора не выдаём.
+    if needs_retry:
+        result["content_verdict"] = verdict if covered else None
+        if can_retry or covered != set(parts) or result["open"]:
+            result["verdict"] = "INCOMPLETE"
+        if can_retry:
+            result["next_action"] = "retry_transport"
+        else:
+            result["reason"] = "Транспорт нестабилен, повтор исчерпан"
+            result["next_action"] = "done" if result["verdict"] == "APPROVED" else "stop_owner"
+    result["transport_only"] = needs_retry and result["verdict"] == "INCOMPLETE"
+    rows = [*history, result]
+    progress = convergence(rows)
+    result["convergence"] = progress
+    result["stalled"] = not result["transport_only"] and progress[-1]["stalled"]
+    if not needs_retry:
         reason = stop_reason(rows, args.stage)
         if any(r.get("decisions") for r in reports):
             reason = "Нужно решение владельца по критериям приёмки"
@@ -679,6 +808,10 @@ def main():
         default="auto",
         help="автовыбор, принудительно файл или только прямой ввод",
     )
+    parser.add_argument(
+        "--advisory", metavar="S1,S2", help="рекомендательные уровни по решению владельца"
+    )
+    parser.add_argument("--advisory-ref", metavar="REF", help="ссылка или цитата решения владельца")
     parser.add_argument("--owner-closing", metavar="DECISION")
     parser.add_argument("--timeout", type=int, default=600)
     args = parser.parse_args()

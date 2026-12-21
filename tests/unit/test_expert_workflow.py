@@ -17,6 +17,7 @@ def finding(**kwargs):
         place="save",
         requirement_ref="R1",
         scenario="read state",
+        repro="read() changes state instead of preserving it",
         evidence="read calls save()",
         consequence="state changed",
         remedy="guard",
@@ -132,13 +133,17 @@ class Tests(unittest.TestCase):
         r.EXPERTS["expertastra"] = blocked
         r.EXPERTS["expertneon"] = broken
         first = r.run_round(self.args, "task", [])
-        self.assertEqual(first["verdict"], "INCOMPLETE")
+        self.assertEqual(first["verdict"], "BLOCKED")
+        self.assertEqual(first["next_action"], "check_blockers")
         self.assertEqual(first["open"]["full"][0]["id"], "1-expertastra-B1")
         r.EXPERTS["expertastra"] = fake
         second = r.run_round(self.args, "retry", [first])
         self.assertEqual(second["open"], first["open"])
         self.assertEqual(len(second["convergence"]), 2)
-        stop = r.run_round(self.args, "retry", [first, second])
+        self.assertEqual(second["next_action"], "supply_context")
+        third = r.run_round(self.args, "retry", [first, second])
+        self.assertEqual(third["next_action"], "stop_owner")
+        stop = r.run_round(self.args, "retry", [first, second, third])
         self.assertEqual(stop["verdict"], "ESCALATE")
 
     def test_journal_lock_and_expert_identity(self):
@@ -174,7 +179,8 @@ class Tests(unittest.TestCase):
             r.severity(finding(reach="chain", rare_events=["io", "IO"]))
 
     def test_truncation_and_critical_gaps(self):
-        self.assertEqual(r.assess(advice(), r.ADVICE, "different", set()), "INCOMPLETE")
+        with self.assertRaises(r.Truncated):
+            r.assess(advice(), r.ADVICE, "different", set())
         answer = review_reply(finding())
         answer["missing"] = [
             dict(kind="material", criterion="R1", need="entry point", why="only caller")
@@ -287,8 +293,9 @@ class Tests(unittest.TestCase):
         first = r.run_round(self.args, "start", [])
         second = r.run_round(self.args, "new", [first])
         self.assertEqual(second["verdict"], "BLOCKED")
-        self.assertEqual(second["next_action"], "stop_owner")
+        self.assertEqual(second["next_action"], "check_blockers")
         self.assertTrue(second["stalled"])
+        self.assertTrue(second["convergence"][-1]["churn"])
 
     def test_unknown_resolution_keeps_other_findings(self):
         answer = review_reply(
@@ -346,7 +353,225 @@ class Tests(unittest.TestCase):
         first = r.run_round(self.args, "code", [])
         second = r.run_round(self.args, "code2", [first])
         self.assertTrue(second["stalled"])
-        self.assertEqual(r.run_round(self.args, "v3", [first, second])["verdict"], "ESCALATE")
+        self.assertEqual(second["next_action"], "check_blockers")
+        third = r.run_round(self.args, "v3", [first, second])
+        self.assertEqual(third["next_action"], "stop_owner")
+        self.assertIn("не сходится", third["reason"])
+        self.assertEqual(
+            r.run_round(self.args, "v4", [first, second, third])["verdict"], "ESCALATE"
+        )
+
+    def journal(self, stage="implementation", expert="both"):
+        self.args.journal = self.root / "rounds.jsonl"
+        self.args.expert = expert
+        self.args.stage = stage
+
+    def test_retry_only_failed_expert_same_material_and_budget(self):
+        self.journal()
+        calls = []
+
+        def broken(*args, **kwargs):
+            calls.append("astra")
+            raise ValueError("invalid")
+
+        r.EXPERTS["expertastra"] = broken
+        first = r.execute(self.args, "v1")
+        self.assertEqual(first["next_action"], "retry_transport")
+        self.assertEqual(first["content_verdict"], "APPROVED")
+        self.assertEqual(first["convergence"], [])
+        self.assertEqual(first["reports"][0]["verdict"], "NO_SIGNAL")
+        self.assertTrue(first["reports"][0]["transport_failure"])
+        self.assertEqual(first["not_verified"][0]["error_type"], "ValueError")
+        with self.assertRaisesRegex(ValueError, "тот же пакет"):
+            r.execute(self.args, "v2")
+        self.assertEqual(calls, ["astra"])
+        r.EXPERTS["expertastra"] = fake
+        r.EXPERTS["expertneon"] = self.fail
+        second = r.execute(self.args, "v1")
+        self.assertEqual(second["reports"][1], first["reports"][1])
+        self.assertEqual(second["verdict"], "APPROVED")
+        self.assertEqual(second["round"], 1)
+        self.assertEqual(len(second["convergence"]), 1)
+        self.assertEqual(second["not_verified"], [])
+        r.EXPERTS["expertastra"] = broken
+        r.EXPERTS["expertneon"] = fake
+        partial = r.execute(self.args, "v2")
+        self.assertEqual(partial["verdict"], "APPROVED")
+        self.assertEqual(partial["next_action"], "done")
+        self.assertIn("нестабилен", partial["reason"])
+        self.assertEqual(partial["not_verified"], first["not_verified"])
+
+    def test_two_transport_failures_stop_without_approval(self):
+        self.journal()
+
+        def broken(*args, **kwargs):
+            raise OSError("offline")
+
+        for name in r.EXPERTS:
+            r.EXPERTS[name] = broken
+        first = r.execute(self.args, "v1")
+        self.assertEqual(first["next_action"], "retry_transport")
+        second = r.execute(self.args, "v1")
+        self.assertEqual(second["verdict"], "INCOMPLETE")
+        self.assertEqual(second["next_action"], "stop_owner")
+        self.assertIn("нестабилен", second["reason"])
+        self.assertEqual(second["convergence"], [])
+        self.assertEqual(len(second["not_verified"]), 2)
+        self.assertEqual(r.execute(self.args, "v1")["verdict"], "ESCALATE")
+        self.assertEqual(len(self.args.journal.read_text().splitlines()), 2)
+
+    def test_partial_approval_only_after_retry(self):
+        self.journal()
+        r.EXPERTS["expertastra"] = lambda *a, **kw: review_reply(nonce="wrong")
+        first = r.execute(self.args, "v1")
+        self.assertEqual(first["next_action"], "retry_transport")
+        self.assertNotEqual(r.EXIT[first["verdict"]], 0)
+        r.EXPERTS["expertneon"] = self.fail
+        second = r.execute(self.args, "v1")
+        self.assertEqual(second["verdict"], "APPROVED")
+        self.assertEqual(second["not_verified"][0]["error_type"], "Truncated")
+        self.assertIn("нестабилен", second["reason"])
+
+    def test_single_transport_and_closing_limit(self):
+        self.journal(expert="expertastra")
+        r.execute(self.args, "v1")
+        self.args.owner_closing = "decision"
+        r.EXPERTS["expertastra"] = lambda *a, **kw: {}
+        first = r.execute(self.args, "v2")
+        self.assertEqual(first["next_action"], "retry_transport")
+        self.args.owner_closing = None
+        with self.assertRaises(ValueError):
+            r.execute(self.args, "v2")
+        self.args.owner_closing = "decision"
+        r.EXPERTS["expertastra"] = fake
+        self.assertEqual(r.execute(self.args, "v2")["verdict"], "APPROVED")
+        self.assertEqual(r.execute(self.args, "v3")["verdict"], "ESCALATE")
+
+    def test_uncovered_part_cannot_be_approved(self):
+        self.journal(expert="expertastra")
+        paths = [self.root / k for k in ("a", "b", "ab")]
+        for path in paths:
+            path.write_text(path.name)
+        self.args.part, self.args.integration = paths[:2], paths[2]
+
+        def incomplete(prompt, *args, **kwargs):
+            if "— part2" in prompt:
+                raise ValueError("broken")
+            return fake(prompt, *args, **kwargs)
+
+        r.EXPERTS["expertastra"] = incomplete
+        self.assertEqual(r.execute(self.args, "v")["next_action"], "retry_transport")
+        paths[0].write_text("changed")
+        with self.assertRaises(ValueError):
+            r.execute(self.args, "v")
+        paths[0].write_text("a")
+        second = r.execute(self.args, "v")
+        self.assertEqual(second["verdict"], "INCOMPLETE")
+        self.assertEqual(second["next_action"], "stop_owner")
+
+    def test_shrinking_gaps_continue_until_plan_budget(self):
+        self.journal("plan", "expertastra")
+        sizes = iter([4, 3, 2, 1])
+
+        def review(prompt, *args, **kwargs):
+            answer = fake(prompt, *args, **kwargs)
+            answer["missing"] = [
+                dict(kind="material", criterion=f"R{i}", need="code", why="proof")
+                for i in range(next(sizes))
+            ]
+            return answer
+
+        r.EXPERTS["expertastra"] = review
+        rows = [r.execute(self.args, str(i)) for i in range(4)]
+        self.assertEqual(
+            [row["next_action"] for row in rows], ["supply_context"] * 3 + ["stop_owner"]
+        )
+        self.assertEqual([x["workload"] for x in rows[-1]["convergence"]], [4, 3, 2, 1])
+        self.assertIn("бюджет", rows[-1]["reason"])
+
+    def test_churn_twice_stops_before_budget(self):
+        self.journal("plan", "expertastra")
+        counter = iter(range(1, 4))
+
+        def churn(prompt, *args, **kwargs):
+            i = next(counter)
+            prior = (
+                [dict(id=f"{i - 1}-expertastra-B1", outcome="fixed", evidence="fixed path")]
+                if i > 1
+                else []
+            )
+            return review_reply(finding(), nonce=prompt.split()[-1], resolved=prior)
+
+        r.EXPERTS["expertastra"] = churn
+        rows = [r.execute(self.args, str(i)) for i in range(3)]
+        self.assertEqual(rows[-1]["next_action"], "stop_owner")
+        self.assertIn("структурный выбор", rows[-1]["reason"])
+        self.assertEqual([x["churn"] for x in rows[-1]["convergence"]], [False, True, True])
+        self.assertEqual(rows[-1]["convergence"][-1]["added"][0][-1], "3-expertastra-B1")
+        self.assertEqual(rows[-1]["convergence"][-1]["removed"][0][-1], "2-expertastra-B1")
+
+    def test_repro_cap_visible_nonblocking_and_does_not_close_old_id(self):
+        self.journal(expert="expertastra")
+
+        def review(prompt, *args, **kwargs):
+            return review_reply(
+                finding(repro=" "),
+                finding(id="B2", repro="", reach="race"),
+                nonce=prompt.split()[-1],
+            )
+
+        r.EXPERTS["expertastra"] = review
+        result = r.execute(self.args, "code")
+        self.assertEqual(result["verdict"], "APPROVED")
+        self.assertEqual(result["counts"]["S3"], 2)
+        self.assertTrue(all(f["capped"] for f in result["reports"][0]["findings"]))
+        self.assertIn("заявлен S1", result["missing"][0])
+        self.assertIn("заявлен S2", result["missing"][1])
+        self.assertEqual(result["convergence"][0]["workload"], 0)
+        ans = review_reply(finding(repro="", origin="repeat"))
+        self.assertEqual(r.assess(ans, r.SCHEMA, "ok", {"B1"}), "INCOMPLETE")
+        with self.assertRaises(ValueError):
+            r.assess(review_reply(finding()), r.SCHEMA, "ok", {"B1"})
+        item = finding()
+        del item["repro"]
+        with self.assertRaises(ValueError):
+            r.assess(review_reply(item), r.SCHEMA, "ok", set())
+
+    def test_legacy_journal_continues_with_prior_id_and_missing(self):
+        self.journal(expert="expertastra")
+
+        def old(prompt, *args, **kwargs):
+            ans = review_reply(finding(), nonce=prompt.split()[-1])
+            ans["missing"] = [dict(kind="material", criterion="R1", need="entry", why="caller")]
+            return ans
+
+        r.EXPERTS["expertastra"] = old
+        row = r.run_round(self.args, "old", [])
+        del row["identity"]["advisory"]
+        for group in (row["reports"][0]["findings"], row["open"]["full"]):
+            del group[0]["repro"]
+        for field in (
+            "advisory_open",
+            "transport_retry",
+            "transport_only",
+            "missing",
+            "not_verified",
+        ):
+            del row[field]
+        self.args.journal.write_text(json.dumps(row) + "\n")
+
+        def new(prompt, *args, **kwargs):
+            self.assertIn("entry", prompt)
+            return review_reply(
+                nonce=prompt.split()[-1],
+                resolved=[dict(id="1-expertastra-B1", outcome="fixed", evidence="guard")],
+            )
+
+        r.EXPERTS["expertastra"] = new
+        result = r.execute(self.args, "new")
+        self.assertEqual(result["verdict"], "APPROVED")
+        self.assertEqual(result["convergence"][0]["workload"], 2)
+        self.assertEqual(result["open"], {})
 
 
 if __name__ == "__main__":

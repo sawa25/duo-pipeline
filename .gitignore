@@ -21,6 +21,9 @@ dist/
 /pipeline/
 pipeline/*/.lock
 
+# рабочие материалы серий в tmp/ (задания, фикстуры, полевые отчёты) — данные, не код
+/tmp/
+
 # git-worktree параллельных серий (git.worktrees_dir из config.json)
 /.worktrees/
 
