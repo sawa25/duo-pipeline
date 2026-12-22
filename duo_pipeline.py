@@ -8425,13 +8425,41 @@ _FIND_SEC_RE = re.compile(r"^##\s+(?:\d+[.)]?\s*)?замечани", re.IGNORECA
 _FIND_ITEM_RE = re.compile(r"^ ?(?:\d+[.)]|[-*•])\s+\S")
 _FIND_NONE_RE = re.compile(r"(?:блокер|существенн)\w*\s*[:—-]?\s*(?:нет|отсутств|не найден)", re.IGNORECASE)
 _FIND_LATENT_RE = re.compile(r"латентн|недостижим|потерь данных нет|не воспроизводится|только честност", re.IGNORECASE)
+# Н70: пункт-абзац с жирным заголовком — `**Н1. БЛОКЕР — …**`, `**1. Существенное — …**`, `**H02.** …` (ведущие нули, одна буква-
+# префикс Н/H/F/R…, закрывающие `**` необязательны); тело — строки до следующего пункта. Формат плавает между сериями:
+# нумерованный и жирный разбираются оба (и вперемешку в одном файле).
+_FIND_BOLD_RE = re.compile(r"^ {0,3}\*{2,3}\s*[^\W\d_]?\d+[.)]\*{0,3}\s+\S")
+_FIND_HEAD_RE = re.compile(r"^ {0,3}#{3,6}\s")          # `###`-подзаголовок внутри раздела закрывает открытый жирный пункт
+_FIND_BACKLOG_RE = re.compile(r"backlog|бэклог", re.IGNORECASE)
+_FIND_CLASSES = (("blocker", "блокер"), ("major", "существенн"), ("cosmetic", "косметик"))
+
+
+def _find_kind(header: str, backlog_aware: bool = False) -> str | None:
+    """Класс пункта по ЗАГОЛОВКУ: первое по позиции вхождение «блокер»/«существенн»/«косметик»; None — класса нет
+    (пункт не считается). `backlog_aware` (жирный формат, Н70): BACKLOG в заголовке — замечание необязательное
+    (как косметика): блокером/существенным не считается и в счёт не идёт."""
+    low = header.lower()
+    pos = {k: low.find(w) for k, w in _FIND_CLASSES if w in low}
+    if not pos:
+        return None
+    kind = min(pos, key=lambda k: pos[k])
+    if backlog_aware and kind != "cosmetic" and _FIND_BACKLOG_RE.search(low):
+        return None
+    return kind
 
 
 def rev_findings(text: str) -> dict | None:
     """Н48: сколько в отчёте ревью «обязательных» пунктов (блокер + существенное) — эвристика по ключевым
-    словам в строках-пунктах раздела «Замечания»; None — раздела нет (формат другой). `latent` — из них с
+    словам в заголовках пунктов раздела «Замечания»; None — раздела нет (формат другой). `latent` — из них с
     пометкой «латентно / недостижимо / потерь данных нет» (граница «обязательно ↔ backlog» плавает от раунда
-    к раунду, поле: 4 из 5 таких пунктов). Не вердикт и не гейт: только материал для решения человека."""
+    к раунду, поле: 4 из 5 таких пунктов). Не вердикт и не гейт: только материал для решения человека.
+
+    Н70: пункт — либо строка нумерованного/маркированного списка (как раньше: класс и латентность — по этой
+    строке), либо абзац с жирным заголовком `**НN. КЛАСС — …**` (его пишет и ревьюер codex): блок до следующего
+    пункта, класс — ТОЛЬКО по заголовку, латентность — по заголовку И телу (пометка обычно в теле), BACKLOG в
+    заголовке — необязательное (в блокер/существенное не идёт); «нет» в заголовке — отсутствие замечаний, только если
+    после него заголовок кончился («Блокеров нет.», но не «Существенное — нет теста …»). Вложенная строка списка без слова-класса остаётся телом жирного блока (шаги
+    сценария не рвут его); со словом-классом — отдельный пункт (в файле с обоими форматами счёт один)."""
     m = _FIND_SEC_RE.search(text or "")
     if not m:
         return None
@@ -8439,18 +8467,37 @@ def rev_findings(text: str) -> dict | None:
     nxt = re.search(r"^## ", rest, re.MULTILINE)
     sec = rest[: nxt.start()] if nxt else rest
     out = {"blocker": 0, "major": 0, "cosmetic": 0, "latent": 0}
-    for ln in sec.splitlines():
-        if not _FIND_ITEM_RE.match(ln) or _FIND_NONE_RE.search(ln):
-            continue
-        low = ln.lower()
-        pos = {k: low.find(w) for k, w in (("blocker", "блокер"), ("major", "существенн"),
-                                           ("cosmetic", "косметик")) if w in low}
-        if not pos:
-            continue
-        kind = min(pos, key=lambda k: pos[k])
+
+    def count(header: str, body: list[str], bold: bool) -> None:
+        none = _FIND_NONE_RE.search(header)
+        # «Блокеров нет.» — отсутствие замечаний; а у жирного заголовка «Существенное — нет теста на пустой кэш»
+        # слово «нет» начинает описание дефекта: «нет» считается отсутствием, только если после него заголовок кончился
+        if none and (not bold or not re.sub(r"[\s*.,:;!—–-]+", "", re.sub(r"^\w*", "", header[none.end():]))):
+            return
+        kind = _find_kind(header, backlog_aware=bold)
+        if kind is None:
+            return
         out[kind] += 1
-        if kind != "cosmetic" and _FIND_LATENT_RE.search(ln):
+        if kind != "cosmetic" and _FIND_LATENT_RE.search("\n".join([header, *body])):
             out["latent"] += 1
+
+    block: tuple[str, list[str]] | None = None          # открытый жирный пункт: (заголовок, строки тела)
+    for ln in sec.splitlines():
+        is_bold = bool(_FIND_BOLD_RE.match(ln))
+        is_item = is_bold or bool(_FIND_ITEM_RE.match(ln))
+        if block is not None:
+            classed_item = is_item and not is_bold and any(w in ln.lower() for _, w in _FIND_CLASSES)
+            if not (is_bold or classed_item or _FIND_HEAD_RE.match(ln)):
+                block[1].append(ln)
+                continue
+            count(block[0], block[1], True)
+            block = None
+        if is_bold:
+            block = (ln, [])
+        elif is_item:
+            count(ln, [], False)
+    if block is not None:
+        count(block[0], block[1], True)
     return out
 
 

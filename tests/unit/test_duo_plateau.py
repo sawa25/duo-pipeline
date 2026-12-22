@@ -52,19 +52,28 @@ TRACE = [3, 2, 1, 1, 2, 1, 1, 2, 2]          # DoD: workload по кругам
 # ---------------------------------------------------------------------------
 
 
-def _findings(n: int, latent: int = 0) -> str:
+def _findings(n: int, latent: int = 0, fmt: str = "numbered") -> str:
     """Раздел «Замечания» с n пунктами «обязательных» (первый — блокер, остальные — существенное);
-    первые `latent` помечены «латентно»."""
+    первые `latent` помечены «латентно». fmt: «numbered» — нумерованный список (пометка в строке пункта);
+    «bold» — Н70: пункты-абзацы с жирными заголовками `**НN. КЛАСС — …**` (пометка — в ТЕЛЕ пункта)."""
     rows = []
     for i in range(1, n + 1):
         kind = "блокер" if i == 1 else "существенное"
+        if fmt == "bold":
+            note = "Это латентно: на текущей конфигурации недостижимо, потерь данных нет.\n" if i <= latent else ""
+            rows.append(f"**Н{i}. {kind.upper()} — тестовое замечание (файл:{i}).**\n"
+                        f"Шаги, координаты, сценарий воспроизведения.\n{note}\n")
+            continue
+        if fmt == "bold_unnumbered":           # «следующий дрейф» формата: жирный заголовок без номера — не распознаётся
+            rows.append(f"**{kind.upper()} — тестовое замечание (файл:{i}).**\nТело.\n\n")
+            continue
         tail = " (латентно, потерь данных нет)" if i <= latent else ""
         rows.append(f"{i}. Н{i} тестовое (файл:{i}) — {kind} — поправить{tail}.\n")
     return "".join(rows) or "нет.\n"
 
 
-def _rev_text(n: int, latent: int = 0) -> str:
-    return CHAIR_REPORT.replace("1. Н1 тестовое (файл:1) — существенное — поправить.\n", _findings(n, latent))
+def _rev_text(n: int, latent: int = 0, fmt: str = "numbered") -> str:
+    return CHAIR_REPORT.replace("1. Н1 тестовое (файл:1) — существенное — поправить.\n", _findings(n, latent, fmt))
 
 
 class PlateauTransport(ScriptedTransport):
@@ -73,9 +82,10 @@ class PlateauTransport(ScriptedTransport):
     после исчерпания очереди — как ScriptedTransport (REVISE с одним замечанием). `modes` — режимы вызовов:
     исполнитель идёт в mode="full"."""
 
-    def __init__(self, works: list[int], **kw):
+    def __init__(self, works: list[int], fmt: str = "numbered", **kw):
         super().__init__(**kw)
         self.works = list(works)
+        self.fmt = fmt                      # формат пунктов в отчётах председателя (Н70: «numbered» | «bold»)
         self.modes: list[str] = []
         self.exec_cost = 0.0                # цена каждого вызова исполнителя (mode="full")
         self.review_cost = 0.0              # цена каждого вызова ревью (участники/председатель)
@@ -84,7 +94,7 @@ class PlateauTransport(ScriptedTransport):
         self.modes.append(mode)
         if "Председатель консилиума" in prompt and not self.responses and self.works:
             n = self.works.pop(0)          # 0 — ACCEPT; -1 — REVISE без обязательных замечаний; n > 0 — REVISE с n
-            self.responses = [CHAIR_ACCEPT if n == 0 else _rev_text(max(n, 0))]
+            self.responses = [CHAIR_ACCEPT if n == 0 else _rev_text(max(n, 0), fmt=self.fmt)]
         resp, sess, cost = super().call(prompt, mode=mode, **kw)
         out = (resp, sess, self.exec_cost if mode == "full" else self.review_cost or cost)
         cwd = kw.get("cwd")
@@ -108,12 +118,12 @@ def _cfg_plateau(tmp_path: Path, repo: Path, k, **limits) -> dict:
     return cfg
 
 
-def _run_plan(tmp_path: Path, works: list[int], k, force: bool = True, **limits):
+def _run_plan(tmp_path: Path, works: list[int], k, force: bool = True, fmt: str = "numbered", **limits):
     tmp_path.mkdir(parents=True, exist_ok=True)
     repo = _init_repo(tmp_path)
     td = _plan_task(repo)
     p = duo.Pipeline(_cfg_plateau(tmp_path, repo, k, **limits), "demo")
-    t = PlateauTransport(works)
+    t = PlateauTransport(works, fmt=fmt)
     p.t = t
     p.run(force_continue=force)
     return td, _td_state(td), t
@@ -195,7 +205,7 @@ def test_bad_plateau_value_is_refused_at_run_like_other_config_errors(tmp_path: 
     assert p.t.modes == []                                       # ни одного вызова модели
 
 
-def _mk_hist(td: Path, phase: str, works: list[int | None], **extra) -> dict:
+def _mk_hist(td: Path, phase: str, works: list[int | None], fmt: str = "numbered", **extra) -> dict:
     """rev-файлы и verdicts фазы с заданным workload (None — отчёт без раздела «Замечания»; 0 — ACCEPT)."""
     verdicts = []
     for i, w in enumerate(works, 1):
@@ -207,7 +217,7 @@ def _mk_hist(td: Path, phase: str, works: list[int | None], **extra) -> dict:
             (td / name).write_text(_rev_text(0).replace("REVISE", "ACCEPT"), encoding="utf-8")
             verdicts.append({"rev": name, "phase": phase, "verdict": "ACCEPT"})
         else:
-            (td / name).write_text(_rev_text(w), encoding="utf-8")
+            (td / name).write_text(_rev_text(w, fmt=fmt), encoding="utf-8")
             verdicts.append({"rev": name, "phase": phase, "verdict": "REVISE"})
     return {"verdicts": verdicts, **extra}
 
