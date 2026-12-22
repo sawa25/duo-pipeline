@@ -191,6 +191,10 @@ Python-проект: `__pycache__/` должен быть в `.gitignore` и з�
 - **Остановка по квоте провайдера** (`429 [1308]`: `halt transport`, `cause=quota`, время сброса в `status`/`wait`) — не перегрузка:
   ждать **сброса**, не 10–15 минут. Продолжить: `duo run --task NAME --resume --wait-quota` (сам дождётся) либо надзор с
   `auto_resume`. `halt kind=env` — нет `claude`/`node` в PATH процесса: чинить окружение (PATH службы, `claude_bin`), затем `--resume`.
+- **`halt kind=convergence`** (плато сходимости: `limits.convergence_plateau` = K, по умолчанию выключено) — K ревью подряд с
+  «обязательными» замечаниями в узкой полосе {m, m+1}, m ≥ 1 (например, 1–2): похоже на каскад, точечные патчи класс не закрывают. Исполнитель не вызывался, трат нет;
+  надзор не возобновляет. Решает человек: `duo rework` (архитектурная директива — штатный ответ и на «дорогую сессию»),
+  `set-verdict ACCEPT --note …` (приёмка с backlog) либо остановка (`merge --owner-closed "…"` для worktree-серии).
 - **Перед `supervisor.auto_resume` проверь окружение службы надзора** (`env -i PATH=<PATH службы> sh -c 'command -v claude; command -v node'`):
   без `node` возобновление падает за минуты. Серии с тяжёлыми прогонами тестов — `parallel.isolate_cgroup` + `memory_max`
   (OOM убьёт область серии, а не IDE); лимиты прогона тестов — в `task.md`.

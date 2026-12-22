@@ -32,7 +32,7 @@ duo_pipeline.py — оркестратор пайплайна «исполнит
                                               цикл: план -> ревью -> правки -> ... -> имплементация
                                               (без --fg — detached: ре-экзек в новой сессии,
                                               переживает закрытие терминала; --fg — старое поведение)
-  merge       --task NAME [--dry-run] [--yes] [--keep-worktree] [--force]   влить принятую worktree-серию
+  merge       --task NAME [--dry-run] [--yes] [--keep-worktree] [--force] [--owner-closed NOTE]   влить принятую worktree-серию
                                               (ветка duo/NAME) в текущую ветку; конфликты видны до касания дерева
   claims      [--task NAME [--drop]]           зоны записи работающих worktree-серий; --drop отпускает зону брошенной
   accept      --task NAME [--dry-run] [--json] [--wait-resources SEC]   живая приёмка: шаги проекта в дереве
@@ -294,6 +294,10 @@ DEFAULTS = {
         # (вместо тихого продолжения до лимита). До этого порога — обычный
         # цикл доработок (legacy-поведение при escalation_after=None).
         "escalation_after": None,
+        # Н66: стоп-правило плато сходимости ревью-цикла (отдельно plan и impl): целое K ≥ 2 — после REVISE, ДО
+        # доработки, K кругов подряд в полосе {m, m+1} «обязательных» замечаний (m ≥ 1) → halt kind=convergence
+        # (needs_human с вариантами решения владельца). null (дефолт) — выкл.: поведение серий прежнее. Для поля — 4
+        "convergence_plateau": None,
         # боевой инцидент (17.10.2026): число повторов вызова исполнителя при транспортном сбое
         # claude CLI («API Error: …») с resume той же сессии; 0 = прежнее поведение
         # (ошибка сразу уходит в «артефакт не найден» → needs_human)
@@ -479,7 +483,7 @@ def expert_cfg(cfg: dict, mode: str = "expert") -> dict:
 
 
 def guard_config_problems(cfg: dict) -> list[str]:
-    """Ошибки в `executor_deny`/`audit`/`resources` — проверяются ЛЕНИВО при `run`, не в `load_config`
+    """Ошибки в `executor_deny`/`audit`/`resources`/`limits.convergence_plateau` — проверяются ЛЕНИВО при `run`, не в `load_config`
     (там SystemExit убил бы `supervise`, который обходит реестр чужих проектов)."""
     bad: list[str] = []
     deny = cfg.get("executor_deny") or []
@@ -499,6 +503,7 @@ def guard_config_problems(cfg: dict) -> list[str]:
         for n in res:
             if not isinstance(n, str) or not n.strip():
                 bad.append(f"resources: пустое/нестроковое имя {n!r}")
+    bad.extend(p for p in (plateau_k(cfg)[1],) if p)        # Н66: опечатка не должна молча выключать стоп-правило
     aud = cfg.get("audit")
     aud = {} if aud is None else aud
     if not isinstance(aud, dict):
@@ -2034,6 +2039,8 @@ IMPL_POLICY_CHAIRMAN_BLOCK = """
 5. Косметику не включай в «Сводку для исполнителя» (ни как «рекомендуется», ни как «дёшево»): только в backlog — каждая лишняя правка исполнителя порождает регресс и ещё один круг ревью.
 6. Не требуй от отчёта исполнителя номеров строк и не сверяй их: ссылки на код — по именам функций, методов и тестов (номера съезжают при правках, это даёт повторяющееся пустое замечание).
 7. Зелёные тесты и сборка — не доказательство покрытия изменений. По диффу и `impl_report` установи, какие изменённые/новые сценарии покрыты тестами. Если изменённое поведение не покрыто и хотя бы одно из них затрагивает критерий приёмки — существенное замечание; ревью сам тест не пишет и не требует написания кода: предложи в замечании минимальный регрессионный тест (что проверяет, какой вход, какое ожидание), не меняя сам код и не расширяя задачу.
+8. Антитредмилл: сверь замечания с предыдущими `rev*_impl.md` каталога артефактов серии. Новый блокер по сравнению с предыдущим ревью обязан назвать, чем он отличен от уже закрытых/классифицированных (какое прежнее замечание и в чём отличие); не отличим — это повтор, а не блокер. Дефект, внесённый правкой предыдущей итерации, назови прямо.
+9. Подтверждая закрытие класса дефектов прежнего ревью, явно перечисли остаток периметра одной строкой в разделе «Что проверено и подтвердилось»: «Класс закрыт, кроме: …» (нет остатка — «кроме: ничего»). Это материал для решения владельца о достаточности; в раздел «Замечания» остаток попадает только как новый блокер или существенное по правилу 8.
 """
 IMPL_POLICY_EXECUTOR_REPORT = (
     "В `impl_report` приведи ФАКТИЧЕСКИЙ вывод (хвост с итоговой строкой) каждой запущенной команды тестов "
@@ -2161,7 +2168,8 @@ ROUNDS_KEY_VERSION = 2
 # 2 — политики приёмки: п.7 impl (покрытие изменённого поведения тестами), п.9 plan («не расширяй ТЗ»; заглушка стала п.10),
 #     блок покрытия в отчёте исполнителя (IMPL_POLICY_EXECUTOR_REPORT)
 # 3 — чек-лист commit_plan ревью (impl): исключение для служебных артефактов серии (Н65) — меняет ВСЕ impl-промпты ревью
-PROMPT_TEMPLATE_REV = 3
+# 4 — политика impl (strict), п.8–9 (Н66): антитредмилл нового блокера и «класс закрыт, кроме: …» — меняет impl-промпты председателя/проверяющего при strict
+PROMPT_TEMPLATE_REV = 4
 # отпечаток состояния дерева (вход ключа кэша раундов): потолок размера файла и всего диффа, блок потокового хэша
 TREE_FP_MAX_FILE = 256 * 1024 * 1024
 TREE_FP_MAX_DIFF = 256 * 1024 * 1024
@@ -6626,7 +6634,8 @@ class Pipeline:
             self.halt(st, "limit",
                       f"исчерпан лимит итераций {what} ({lim}): ревью {rev_file.name} (REVISE) завершено, "
                       f"доработка по нему НЕ начата. Подними limits.{key} (или `run --task {self.task} "
-                      f"--resume --add-iterations N`) — продолжение начнётся с доработки по {rev_file.name}. "
+                      f"--resume --add-iterations N`) — продолжение начнётся с доработки по {rev_file.name}."
+                      f"{self._plateau_note(st, phase)} "
                       f"Артефакты: `{arts_rel}/`.{convergence_summary(self.task_dir, st, phase)}", phase=phase)
             return True
         try:
@@ -6634,10 +6643,97 @@ class Pipeline:
         except BudgetExhausted as e:
             st["rework"] = marker
             self.halt(st, "budget", f"{e} — ревью {rev_file.name} завершено, доработка по нему НЕ начата. "
-                      f"Подними limits.budget_usd либо `run --task {self.task} --resume --add-budget USD`",
-                      phase=phase)
+                      f"Подними limits.budget_usd либо `run --task {self.task} --resume --add-budget USD`"
+                      f"{self._plateau_note(st, phase)}", phase=phase)
             return True
-        return False
+        return self._plateau_stop(st, phase, rev_file)
+
+    # ---------- Н66: плато сходимости ----------
+
+    def _plateau_info(self, st: dict, phase: str) -> dict | None:
+        """Серия «плато» фазы, если детектор включён (`limits.convergence_plateau`) и она достигла K; иначе None.
+        Всё считается из verdicts и rev-файлов (см. `plateau_rounds`) — при выключенном детекторе история не читается."""
+        k, _problem = plateau_k(self.cfg)
+        if k is None:
+            return None
+        rounds = plateau_rounds(self.task_dir, st, phase)
+        count, lo, hi = plateau_streak([w for _, w in rounds])
+        if count < k:
+            return None
+        return {"k": k, "count": count, "lo": lo, "hi": hi, "revs": [n for n, _ in rounds[-count:]]}
+
+    @staticmethod
+    def _plateau_span(info: dict) -> str:
+        """«rev020…rev023: 1–2 обязательных» — какие круги и в какой полосе."""
+        revs = [r.split("_")[0] for r in info["revs"]]
+        span = revs[0] if len(revs) == 1 else f"{revs[0]}…{revs[-1]}"
+        band = str(info["lo"]) if info["lo"] == info["hi"] else f"{info['lo']}–{info['hi']}"
+        return f"{span}: {band} обязательных"
+
+    def _plateau_note(self, st: dict, phase: str) -> str:
+        """Фраза в тексте остановки по лимиту/бюджету, когда плато тоже достигнуто: после возобновления серия
+        остановится по плато ДО доработки (проверка при возобновлении) — слепое продление лимита не поможет."""
+        info = self._plateau_info(st, phase)
+        if info is None:
+            return ""
+        return (f" Плато сходимости тоже достигнуто ({self._plateau_span(info)}, K={info['k']}): после "
+                f"возобновления серия остановится по плато до доработки — выбирай `rework`/`set-verdict`, "
+                f"а не слепое продление.")
+
+    def _plateau_diag(self, st: dict, phase: str) -> None:
+        """Видимая причина «молчаливой неработоспособности»: ПОСЛЕДНИЙ круг не дал разбираемых обязательных
+        замечаний (формат отчёта не распознан либо REVISE при 0) — счётчик сброшен, и это не должно быть тихим."""
+        rounds = plateau_rounds(self.task_dir, st, phase)
+        if not rounds:
+            return
+        name, w = rounds[-1]
+        if w is None:
+            log(self.task_dir, f"плато: в {name} не разобраны обязательные замечания (раздела «Замечания» нет "
+                               f"или файл нечитаем) — счётчик плато сброшен")
+        elif w == 0:
+            log(self.task_dir, f"плато: {name} — REVISE при 0 разобранных обязательных (формат пунктов не "
+                               f"распознан либо остались только backlog/латентные) — счётчик плато сброшен")
+
+    def _plateau_stop(self, st: dict, phase: str, rev_file: Path) -> bool:
+        """Н66: стоп-правило плато. Вызывается после REVISE ДО доработки исполнителя: на границе итерации
+        (`_boundary_stop`, после лимита и бюджета) и при возобновлении с маркером доработки (до `revise_*`).
+        True — серия остановлена `halt(kind="convergence")` (needs_human, не возобновляется сама: решение за
+        человеком); при выключенном детекторе (дефолт) — False без чтения истории. НЕ вердикт и не авто-ACCEPT."""
+        if plateau_k(self.cfg)[0] is None:
+            return False
+        if any(v.get("rev") == rev_file.name and v.get("source") == "errata_cross_check"
+               for v in (st.get("verdicts") or []) if isinstance(v, dict)):
+            return False      # механический авто-REVISE сверки эррат — не круг ревью: плато не проверяем и не дублируем диагностику
+        info = self._plateau_info(st, phase)
+        if info is None:
+            self._plateau_diag(st, phase)
+            return False
+        t, ph = self.task, phase
+        # ключевое — в первых ~190 символах (уведомление видит 200, `wait` — 300): плато, «доработка НЕ начата» и все
+        # три варианта; пояснения, точные команды и сводка Н48 — ниже
+        reason = (f"плато сходимости {ph} (K={info['k']}): {info['count']} ревью подряд ({self._plateau_span(info)}) — "
+                  f"каскад. Доработка по {rev_file.name} НЕ начата. Варианты: `rework`, `set-verdict ACCEPT`, "
+                  f"остановка серии. Похоже, класс дефектов не закрывается точечными патчами: `rework` — "
+                  f"архитектурная директива, `set-verdict ACCEPT` — приёмка с backlog; на доработку ничего "
+                  f"не потрачено. Команды: "
+                  f"`rework --task {t} --phase {ph} --review FILE`; "
+                  f"`set-verdict --task {t} --verdict ACCEPT --note ...`; закрыть worktree-серию без ACCEPT — "
+                  f"`merge --task {t} --owner-closed \"...\"`. Продолжить вопреки плато: "
+                  f"`set-verdict --task {t} --verdict REVISE --note ...` (окно плато и счётчик итераций начнутся заново)."
+                  f"{convergence_summary(self.task_dir, st, phase)}")
+        st.pop("rework", None)           # маркер доработки (если был) снимает человек решением: enter_rework / ACCEPT
+        log(self.task_dir, f"плато: {self._plateau_span(info)} подряд ({info['count']} ≥ K={info['k']}) — "
+                           f"остановка до доработки по {rev_file.name}")
+        self.halt(st, "convergence", reason, phase=phase, resumable=False)
+        return True
+
+    def _plateau_resume_stop(self, st: dict, phase: str) -> bool:
+        """Возобновление (`run --resume` и др.): маркер доработки по уже завершённому ревью + плато в истории →
+        остановка ДО `revise_*`, чтобы старая серия (в т.ч. начатая до включения детектора) не тратила ещё итерацию."""
+        rw = st.get("rework")
+        if not isinstance(rw, dict) or rw.get("phase") != phase or not rw.get("rev"):
+            return False
+        return self._plateau_stop(st, phase, self.task_dir / str(rw["rev"]))
 
     def run(self, phases: str = "auto", force_continue: bool = False, add_budget: float = 0.0,
             add_iterations: int = 0, resume: bool = False, allow_shared_parallel: bool = False,
@@ -6652,7 +6748,7 @@ class Pipeline:
         ресурс из `resources` (0 — отказ сразу)."""
         problems = guard_config_problems(self.cfg)
         if problems:
-            sys.exit("ОТКАЗ: ошибки конфигурации (executor_deny/audit/resources): " + "; ".join(problems))
+            sys.exit("ОТКАЗ: ошибки конфигурации (executor_deny/audit/resources/limits): " + "; ".join(problems))
         self.acquire_lock()
         self._live_state: dict | None = None
         try:
@@ -6860,6 +6956,9 @@ class Pipeline:
                                 lambda resumed: ex.make_plan(self.task_text(st), v, resumed=resumed))
                 st["plan_version"] = v
                 self.save_state(st)
+            # Н66: возобновление с маркером доработки (limit/budget/crash) при плато в истории — стоп ДО revise
+            if self._plateau_resume_stop(st, "plan"):
+                return
             # pipework2: ручная доработка — ПЕРВЫМ шагом исполнитель переписывает план
             # по зарегистрированному ревью, и только потом ревью уже новой версии
             if st.get("rework", {}).get("phase") == "plan":
@@ -6960,6 +7059,9 @@ class Pipeline:
                                 lambda resumed: ex2.implement(self.task_text(st), plan_rel, v, resumed=resumed))
                 st["impl_version"] = v
                 self.save_state(st)
+            # Н66: то же для impl — до revise по маркеру доработки; ниже ручная доработка владельца окно сбрасывает сама
+            if self._plateau_resume_stop(st, "impl"):
+                return
             # pipework2: ручная доработка impl — исполнитель правит по зарегистрированному
             # ревью ДО нового ревью (иначе ревьюировалась бы прежняя версия)
             if st.get("rework", {}).get("phase") == "impl":
@@ -8387,6 +8489,66 @@ def convergence_summary(task_dir: Path, st: dict, phase: str) -> str:
         return ""
 
 
+def plateau_k(cfg: dict) -> tuple[int | None, str | None]:
+    """Н66: `limits.convergence_plateau` → (K, None); (None, None) — выключено (null/нет ключа, дефолт);
+    (None, проблема) — значение не годится (опечатка не должна молча выключать защиту: `run` отказывает)."""
+    lim = cfg.get("limits") if isinstance(cfg.get("limits"), dict) else {}
+    v = lim.get("convergence_plateau")
+    if v is None:
+        return None, None
+    if isinstance(v, bool) or not isinstance(v, int) or v < 2:
+        return None, f"limits.convergence_plateau должен быть целым K ≥ 2 либо null (выкл.), получено {v!r}"
+    return v, None
+
+
+def plateau_rounds(task_dir: Path, st: dict, phase: str) -> list[tuple[str, int | None]]:
+    """Н66: круги ревью фазы с их workload («обязательные» = блокер + существенное − латентные, разбор Н48
+    `rev_findings`), по порядку. Источник — ТОЛЬКО verdicts и rev-файлы (отдельного счётчика в state нет: серия,
+    начатая до обновления, попадает под стоп честно). Окно — после последнего ручного вмешательства
+    (`iter_base.verdicts`: `rework`/`set-verdict` начинают его заново). Механические авто-REVISE
+    `errata_cross_check` не ревью и не входят. ACCEPT → 0; REVISE без разбираемого раздела «Замечания»
+    (или файл нечитаем) → None («неизвестно»)."""
+    ib = st.get("iter_base") if isinstance(st.get("iter_base"), dict) else {}
+    try:
+        base = max(0, int(ib.get("verdicts", 0) or 0))
+    except (TypeError, ValueError):
+        base = 0
+    out: list[tuple[str, int | None]] = []
+    for v in (st.get("verdicts") or [])[base:]:
+        if not isinstance(v, dict) or v.get("phase") != phase or not str(v.get("rev", "")).startswith("rev"):
+            continue
+        if v.get("source") == "errata_cross_check":
+            continue
+        name = str(v["rev"])
+        if v.get("verdict") != "REVISE":
+            out.append((name, 0))
+            continue
+        try:
+            f = rev_findings((task_dir / name).read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            f = None
+        out.append((name, None if f is None else max(0, f["blocker"] + f["major"] - f["latent"])))
+    return out
+
+
+def plateau_streak(works: list[int | None]) -> tuple[int, int, int]:
+    """Н66: (длина, дно m, потолок) финальной серии «плато» последовательности workload; (0, 0, 0) — серии нет.
+
+    Серия — НАИДЛИННЕЙШИЙ суффикс S после последнего 0/None (0 — путь к ACCEPT, None — формат не разобран: оба
+    сбрасывают), у которого `S[0] == min(S)` и `max(S) ≤ S[0] + 1`: плато начинается с круга, где workload достиг
+    дна полосы {m, m+1}, и дальше не опускается ниже m и не поднимается выше m+1. Спуск ниже дна («существенное
+    сокращение») начинает серию заново с нового дна (3,2,1,1,2,1 → серия 1,1,2,1, а не 2,1,1,2,1); сдвиг вверх
+    захватывает хвост с нового дна (1,2,3,2,3 → 2,3,2,3). Полевой хвост 1,1,2,1,1,2,2 — одна серия, строгое
+    убывание (16,13,12,8) — серий длиннее 1 нет."""
+    cut = max((i for i, w in enumerate(works) if not w), default=-1)
+    tail = [w for w in works[cut + 1:] if w]            # после среза — только положительные числа
+    for s in range(len(tail)):
+        seg = tail[s:]
+        if min(seg) == seg[0] and max(seg) <= seg[0] + 1:
+            return len(seg), seg[0], max(seg)
+    return 0, 0, 0
+
+
 def review_transport_totals(st: dict) -> dict:
     """Н49: суммарные счётчики транспорта ревью серии — по завершённым ревью (`review_telemetry`) И по
     оборванным исключением (`review_aborted`: ретраи, которые раньше терялись вместе с ревью). Плюс число
@@ -8438,6 +8600,8 @@ def waiting_info(st: dict, now: float | None = None) -> dict | None:
     phase = st.get("phase")
     if phase not in ("impl_pending", "done", "needs_human"):
         return None
+    if isinstance(st.get("owner_closure"), dict):
+        return None                       # Н67: серия закрыта владельцем (`merge --owner-closed`) — ждать некого
     since = 0.0
     if phase == "needs_human":
         try:
@@ -8590,7 +8754,11 @@ def cmd_status(cfg: dict, args) -> None:
             reset_at = h.get("reset_at")
             print(f"причина: квота провайдера; сброс {format_reset(reset_at)}; "
                   f"{quota_left(cfg, args.task, float(reset_at) if reset_at else None)}")
-    wait = waiting_info(st)
+    closure = st.get("owner_closure") if isinstance(st.get("owner_closure"), dict) else None
+    if closure:
+        print(f"ЗАКРЫТА ВЛАДЕЛЬЦЕМ ({closure.get('at')}, phase на момент закрытия: {closure.get('phase')}): "
+              f"{closure.get('note')} — `merge --owner-closed`; phase серии не менялась")
+    wait = waiting_info(st)               # закрытая владельцем серия (owner_closure) здесь None: «ЖДЁТ ВАС» не печатается
     if wait and (wait["phase"] != "done" or wait["min"] < 24 * 60):     # давно закрытые серии не шумим
         age = format_wait_age(wait["min"])
         if wait["phase"] == "impl_pending":
@@ -9245,6 +9413,10 @@ def cmd_merge(cfg: dict, args) -> int:
     на свой риск); (3) `git merge --no-ff`; провал — `merge --abort`, дерево как было;
     (4) зона записи отпускается (параллельные серии больше не блокируются), worktree
     удаляется (симлинки provisioning снимаются заранее — `--force` не нужен). Ветка остаётся.
+    Н67: `--owner-closed NOTE` — регламентное закрытие серии владельцем: слияние не-done серии БЕЗ `--force`, причина
+    (NOTE, непустая) и время пишутся в `state.owner_closure` инструментом после реального слияния. `--force` остаётся
+    как был (без записи причины). Н68: неотслеживаемые файлы основного дерева, которые слияние перезаписало бы,
+    видны ДО попытки — и в `--dry-run`, и в реальном запуске (раньше dry-run «проходил», а `git merge` откатывался).
     Код выхода: 0 — слито / нечего сливать / dry-run без конфликтов; 1 — конфликты или отказ."""
     p = Pipeline(cfg, args.task)
     if p.isolation != "worktree":
@@ -9263,10 +9435,27 @@ def _merge_locked(cfg: dict, args, p: Pipeline) -> int:
     arts_rel = f"{cfg['artifacts_dir']}/{task}"
     branch = f"{cfg['git']['branch_prefix']}{task}"
     wt = p.work_path
-    if st.get("phase") != "done" and not args.force:
-        print(f"ОТКАЗ: серия в phase={st.get('phase')} — сливать можно только принятую (done). "
-              f"`--force` — на свой риск")
+    owner_note = getattr(args, "owner_closed", None)
+    if owner_note is not None and not str(owner_note).strip():
+        print("ОТКАЗ: --owner-closed требует непустую пометку — что решил владелец и почему (она пишется в "
+              "state.owner_closure для аудита): `--owner-closed \"решение владельца …\"`")
         return 1
+    owner_note = None if owner_note is None else str(owner_note).strip()
+    closure_phase = st.get("phase")
+    if closure_phase != "done":
+        if owner_note is not None:
+            print(f"закрытие владельцем: серия в phase={closure_phase} — слияние разрешено `--owner-closed` "
+                  f"(пометка: {owner_note}); " + ("dry-run: owner_closure не записывается" if args.dry_run
+                                                  else "owner_closure запишется в state после слияния"))
+        elif not args.force:
+            print(f"ОТКАЗ: серия в phase={closure_phase} — сливать можно только принятую (done). "
+                  f"`--owner-closed \"решение владельца …\"` — закрытие серии владельцем с записью причины в state; "
+                  f"`--force` — на свой риск (без записи причины)")
+            return 1
+    elif owner_note is not None:
+        print("ВНИМАНИЕ: серия уже принята ревью (phase=done) — `--owner-closed` не нужен; "
+              "пометка owner_closure НЕ записана, слияние идёт обычным порядком")
+        owner_note = None
     rc, _ = sh(["git", "rev-parse", "--verify", "-q", f"refs/heads/{branch}"], cwd=repo)
     if rc != 0:
         print(f"ОТКАЗ: ветки {branch} нет — сливать нечего")
@@ -9298,7 +9487,8 @@ def _merge_locked(cfg: dict, args, p: Pipeline) -> int:
     if n_commits == 0:
         print(f"нечего сливать: {branch} уже целиком в {target} (новых коммитов нет)")
         if not args.dry_run:
-            _finish_merge(cfg, p, st, target, merged=False, keep=args.keep_worktree)
+            _finish_merge(cfg, p, st, target, merged=False, keep=args.keep_worktree,
+                          owner_note=owner_note, closure_phase=closure_phase)
         return 0
     hs = _head_series_status(cfg, repo, target)
     if hs:
@@ -9334,9 +9524,25 @@ def _merge_locked(cfg: dict, args, p: Pipeline) -> int:
             print(f"Разреши их в worktree серии, не в основном дереве:\n"
                   f"  git -C {wt} merge {target}   # разрулить конфликты, закоммитить\n"
                   f"затем повтори `merge --task {task}`")
+            # Н68: содержательный конфликт и untracked-пересечение — независимые препятствия; показываем оба сразу,
+            # чтобы после разрешения первого владелец не упёрся во второе (код выхода прежний — 1)
+            clash = untracked_merge_conflicts(repo, branch, out)
+            if clash:
+                print(_untracked_clash_text(repo, branch, clash, args.dry_run))
         else:
             print(f"merge-tree не смог проверить слияние (rc={rc}): {out.strip()[:300]}")
         return 1
+    clash = untracked_merge_conflicts(repo, branch, out)
+    if clash:
+        print(_untracked_clash_text(repo, branch, clash, args.dry_run))
+        return 1
+    if clash is None:
+        print("ВНИМАНИЕ: проверка untracked-файлов основного дерева не завершилась (git не вернул список) — "
+              "отсутствие пересечений НЕ подтверждено")
+        if args.dry_run:
+            print("dry-run: чистым не объявляю — повтори; реальный `git merge` на таком пересечении откажет "
+                  "сам, не перезаписывая файлы")
+            return 1
     if args.dry_run:
         print("dry-run: конфликтов нет, слияние пройдёт чисто")
         print(f"гейты в чистой копии: запустите `gates --task {task}`")   # pipegates: подсказка, без автозапуска
@@ -9358,12 +9564,72 @@ def _merge_locked(cfg: dict, args, p: Pipeline) -> int:
         print(f"git merge не удался, дерево возвращено как было:\n{out.strip()[:600]}")
         return 1
     print(f"слито: {branch} → {target}")
-    _finish_merge(cfg, p, st, target, merged=True, keep=args.keep_worktree)
+    _finish_merge(cfg, p, st, target, merged=True, keep=args.keep_worktree,
+                  owner_note=owner_note, closure_phase=closure_phase)
     return 0
 
 
-def _finish_merge(cfg: dict, p: Pipeline, st: dict, target: str, merged: bool, keep: bool) -> None:
-    """После слияния (или «уже слито»): отпустить зону, записать след в state, убрать worktree."""
+def _git_z(repo: Path, args: list[str]) -> list[str] | None:
+    """`git <args>` с NUL-разделёнными путями на выходе → список (байты → str через surrogateescape: не-ASCII
+    имена не ломают разбор; stderr не примешивается). None — git не смог (пустой список — успешный пустой вывод)."""
+    try:
+        r = subprocess.run(["git", *args], cwd=repo, capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    return [x.decode("utf-8", "surrogateescape") for x in r.stdout.split(b"\0") if x]
+
+
+def untracked_merge_conflicts(repo: Path, branch: str, merge_tree_out: str = "") -> list[str] | None:
+    """Н68: untracked-файлы основного дерева, которые слияние `branch` перезаписало бы (реальный `git merge` на них
+    отказывает «untracked working tree files would be overwritten», а `git merge-tree` их не видит). Входящие пути —
+    добавленные слиянием относительно HEAD: по результирующему дереву, если оно есть в выводе `merge-tree`
+    (`merge_tree_out`, первая строка — OID), иначе по добавлениям ветки (`HEAD...branch`). Совпадение — по файлу,
+    по «родитель входящего пути — untracked-файл» и по «входящий файл на месте untracked-каталога». Игнорируемые
+    файлы не считаются (git их не защищает). Без автоприоритета сторон: функция только читает.
+    [] — пересечений нет (проверка состоялась); None — проверку выполнить не удалось (сбой git): вызывающий НЕ вправе
+    выдавать это за «конфликтов нет»."""
+    first = (merge_tree_out.splitlines() or [""])[0].strip()
+    incoming = None
+    if re.fullmatch(r"[0-9a-f]{40,64}", first):
+        incoming = _git_z(repo, ["diff", "-z", "--no-renames", "--diff-filter=A", "--name-only", "HEAD", first])
+    if incoming is None:
+        incoming = _git_z(repo, ["diff", "-z", "--no-renames", "--diff-filter=A", "--name-only", f"HEAD...{branch}"])
+    if incoming is None:
+        return None
+    if not incoming:
+        return []
+    untracked = _git_z(repo, ["ls-files", "-z", "--others", "--exclude-standard", "--full-name"])
+    if untracked is None:
+        return None
+    files = set(untracked)
+    dirs = {"/".join(u.split("/")[:i]) for u in untracked for i in range(1, u.count("/") + 1)}
+    hit = []
+    for path in incoming:
+        parts = path.split("/")
+        if path in files or path in dirs or any("/".join(parts[:i]) in files for i in range(1, len(parts))):
+            hit.append(path)
+    return sorted(hit)
+
+
+def _untracked_clash_text(repo: Path, branch: str, clash: list[str], dry_run: bool) -> str:
+    """Текст предупреждения Н68. Имена с невалидным UTF-8 (surrogateescape) печатаются с заменой: `print` в строгой
+    кодировке иначе упал бы с UnicodeEncodeError прямо на предупреждении."""
+    names = [c.encode("utf-8", "surrogateescape").decode("utf-8", "replace") for c in clash]
+    shown = ", ".join(names[:15]) + (f" … (+{len(names) - 15})" if len(names) > 15 else "")
+    return (f"ВНИМАНИЕ: в основном дереве {repo} есть untracked-файлы, конфликтующие с входящими "
+            f"({len(names)}): {shown}\n"
+            f"`git merge` откажет, не перезаписывая их. Сравни свою копию с версией из ветки "
+            f"(`git show {branch}:<путь>`), затем убери её из основного дерева либо закоммить и повтори merge; "
+            f"сторону автоматически не выбираю" + (" (dry-run: слияние в таком виде НЕ пройдёт)" if dry_run else ""))
+
+
+def _finish_merge(cfg: dict, p: Pipeline, st: dict, target: str, merged: bool, keep: bool, *,
+                  owner_note: str | None = None, closure_phase: str | None = None) -> None:
+    """После слияния (или «уже слито»): отпустить зону, записать след в state, убрать worktree.
+    Н67: owner_note (закрытие владельцем не-done серии) пишется в `owner_closure` ТЕМ ЖЕ сохранением, что и `merged`:
+    окна «слито, но без аудита» нет; phase серии не меняется."""
     now = datetime.now().isoformat(timespec="seconds")
     claim = st.get("claim")
     if isinstance(claim, dict):
@@ -9371,7 +9637,15 @@ def _finish_merge(cfg: dict, p: Pipeline, st: dict, target: str, merged: bool, k
         claim["released_at"] = now
     _, head = sh(["git", "rev-parse", "HEAD"], cwd=p.repo)
     st["merged"] = {"into": target, "commit": head.strip(), "at": now, "new_commits": merged}
+    if owner_note:
+        closure = {"note": owner_note, "at": now, "phase": closure_phase}
+        halt = st.get("halt")
+        if isinstance(halt, dict) and halt.get("kind"):
+            closure["halt"] = str(halt["kind"])
+        st["owner_closure"] = closure
     p.save_state(st)
+    if owner_note:
+        log(p.task_dir, f"ЗАКРЫТИЕ ВЛАДЕЛЬЦЕМ (merge --owner-closed, phase={closure_phase}): {owner_note}")
     log(p.task_dir, f"MERGE: {cfg['git']['branch_prefix']}{p.task} → {target} ({head.strip()[:10]}); зона записи отпущена")
     wt = p.work_path
     if keep or not (wt / ".git").exists():
@@ -10210,6 +10484,10 @@ def main() -> None:
     p.add_argument("--yes", action="store_true", help="не спрашивать подтверждение")
     p.add_argument("--keep-worktree", action="store_true", help="после слияния не удалять worktree серии")
     p.add_argument("--force", action="store_true", help="разрешить слияние серии не в phase=done и слияние в ветку ЖИВОЙ другой серии")
+    p.add_argument("--owner-closed", metavar="NOTE", default=None,
+                   help="закрытие серии владельцем: разрешить слияние не-done серии (needs_human/halt) БЕЗ --force и "
+                        "записать state.owner_closure {note, время}; NOTE (непустая) — что решено и почему. "
+                        "На done-серии — только предупреждение")
     p = sub.add_parser("claims", help="зоны записи работающих worktree-серий; --drop отпускает зону брошенной серии")
     p.add_argument("--task", help="показать/отпустить зону только этой серии")
     p.add_argument("--drop", action="store_true", help="отпустить зону серии --task (серия не должна быть запущена)")

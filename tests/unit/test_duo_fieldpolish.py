@@ -273,4 +273,4 @@ def test_executor_prompts_do_not_carry_the_reviewer_exception(tmp_path: Path):
 
 
 def test_template_rev_is_bumped_for_the_reviewer_text_change():
-    assert duo.PROMPT_TEMPLATE_REV == GOLDEN_TEMPLATE_REV == 3
+    assert duo.PROMPT_TEMPLATE_REV == GOLDEN_TEMPLATE_REV == 4     # Н66: п.8–9 политики impl

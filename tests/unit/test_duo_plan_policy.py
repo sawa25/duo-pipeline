@@ -364,8 +364,9 @@ def _pair_prompt(reviewer, cfg: dict, phase: str) -> str:
 
 def test_impl_chairman_block_has_the_coverage_item_and_consecutive_numbering():
     block = duo.IMPL_POLICY_CHAIRMAN_BLOCK
-    assert _item_numbers(block) == [1, 2, 3, 4, 5, 6, 7]
+    assert _item_numbers(block) == [1, 2, 3, 4, 5, 6, 7, 8, 9]                 # Н66: п.8–9 (антитредмилл, остаток периметра)
     assert _item(block, 7).startswith("7. Зелёные тесты и сборка — не доказательство покрытия изменений.")
+    assert _item(block, 8).startswith("8. Антитредмилл:") and _item(block, 9).startswith("9. Подтверждая закрытие класса")
     assert "минимальный регрессионный тест (что проверяет, какой вход, какое ожидание)" in block
     assert "не меняя сам код и не расширяя задачу" in block
 
