@@ -60,7 +60,7 @@ DEFAULT_PROFILES = {"codex": "codex"}
 # launch-ключи секции `codex`, которые routed-серии берут ТОЛЬКО из снимка машинного слоя (как expert.agy)
 CODEX_LAUNCH_KEYS = ("command", "reviewer_args")
 TARGET_KEYS = ("profile", "model", "effort", "style")
-ROUTING_KEYS = ("version", "enabled", "targets", "presets", *SCENARIOS)
+ROUTING_KEYS = ("version", "enabled", "targets", "presets", "council_presets", *SCENARIOS)
 # именованные пресеты (`routing.presets`): имя над формой pair|duo, называющее связку моделей на ролях. Только машинный слой:
 # load_config вырезает `routing.presets` проектного `.duo/config.json` и ставит этот служебный маркер (ошибка валидации)
 PRESET_NAME_RE = re.compile(r"[a-z0-9_-]+")
@@ -409,6 +409,106 @@ def _presets_problems(core, cfg: dict, r: dict, targets, kinds: dict) -> list[st
     return bad
 
 
+# --- council_presets: пресеты консилиума по вектору (P5 задания council) ------------------------------------
+
+COUNCIL_ROLES = ("council.a", "council.b", "council.synth")
+
+
+def council_preset_names(cfg: dict) -> list[str]:
+    """Имена council-пресетов машинного слоя (отсортированы)."""
+    r = cfg.get("routing") if isinstance(cfg.get("routing"), dict) else {}
+    p = r.get("council_presets")
+    return sorted(str(k) for k in p) if isinstance(p, dict) else []
+
+
+def _council_presets_problems(core, cfg: dict, r: dict, targets, kinds: dict) -> list[str]:
+    """Ошибки `routing.council_presets`: три обязательные роли council.a/b/synth, все — из targets, исполнителем
+    назначить нельзя (проверяющий читает, не пишет). Лишние роли — ошибка."""
+    if "council_presets" not in r:
+        return []
+    cps = r["council_presets"]
+    if not isinstance(cps, dict):
+        return [f"routing.council_presets должен быть объектом {{имя: {{roles}}}} (получено {type(cps).__name__})"]
+    bad: list[str] = []
+    for name, block in cps.items():
+        where = f"routing.council_presets.{name}"
+        if not isinstance(name, str) or not PRESET_NAME_RE.fullmatch(name):
+            bad.append(f"{where}: имя пресета должно быть непустой строкой из [a-z0-9_-]")
+        if not isinstance(block, dict):
+            bad.append(f"{where} должен быть объектом {{roles}}")
+            continue
+        for k in block:
+            if k != "roles":
+                bad.append(f"{where}.{k}: неизвестный ключ (допустим только roles)")
+        roles = block.get("roles")
+        if not isinstance(roles, dict):
+            bad.append(f"{where}.roles обязателен: {{council.a, council.b, council.synth}}")
+            continue
+        for k in roles:
+            if k not in COUNCIL_ROLES:
+                bad.append(f"{where}.roles.{k}: неизвестная роль (допустимы {', '.join(COUNCIL_ROLES)})")
+        for role in COUNCIL_ROLES:
+            tname = roles.get(role)
+            if not _non_empty_str(tname):
+                bad.append(f"{where}.roles.{role} обязателен")
+            elif isinstance(targets, dict) and tname not in targets:
+                bad.append(f"{where}.roles.{role}: цель {tname!r} не описана в routing.targets")
+            elif isinstance(targets, dict):
+                tgt = targets.get(tname)
+                drv = kinds.get(tgt.get("profile")) if isinstance(tgt, dict) and isinstance(tgt.get("profile"), str) else None
+                if drv in REVIEWER_ONLY_DRIVERS and role != "council.synth":
+                    pass  # codex допустим: он работает как проверяющий (read-only)
+    return bad
+
+
+def council_preset_lookup(cfg: dict, name) -> tuple[dict | None, str]:
+    """Council-пресет `name`: (блок с roles, "") либо (None, причина отказа). Без валидации targets
+    (делает routing_problems); здесь — enabled/секция/имя/структура."""
+    r = cfg.get("routing") if isinstance(cfg.get("routing"), dict) else {}
+    if not r:
+        return None, (f"council-пресет {name!r}: секция routing не задана — council-пресеты описываются в машинном "
+                      f"слое (routing.targets + routing.council_presets)")
+    if r.get("enabled") is False:
+        return None, f"council-пресет {name!r}: routing.enabled=false — маршрутизация выключена"
+    avail = council_preset_names(cfg)
+    if not isinstance(name, str) or not PRESET_NAME_RE.fullmatch(name) or name not in avail:
+        listed = f"доступны: {', '.join(avail)}" if avail else "в routing.council_presets пресетов нет"
+        return None, (f"council-пресет {name!r} не найден ({listed}). Пример для docs/CHEATSHEET-CONTROL.md: "
+                      f"routing.council_presets.councilastra: {{\"roles\": {{\"council.a\": \"astra\", "
+                      f"\"council.b\": \"neon\", \"council.synth\": \"astra\"}}}}")
+    block = r["council_presets"][name]
+    if not isinstance(block, dict) or not isinstance(block.get("roles"), dict):
+        return None, f"council-пресет {name!r}: блок должен быть объектом с roles ({{council.a, council.b, council.synth}})"
+    roles = block["roles"]
+    missing = [r for r in COUNCIL_ROLES if not _non_empty_str(roles.get(r))]
+    if missing:
+        return None, f"council-пресет {name!r}: не заданы роли {', '.join(missing)}"
+    extra = [k for k in roles if k not in COUNCIL_ROLES]
+    if extra:
+        return None, f"council-пресет {name!r}: лишние роли {', '.join(extra)} (допустимы {', '.join(COUNCIL_ROLES)})"
+    return block, ""
+
+
+def council_assignments(core, cfg: dict, preset_name: str) -> dict:
+    """Назначения council-пресета: {council.a: {target, profile, driver, model, effort}, ...}.
+    Конфиг уже проверен. Для создания DriverPool и вызовов."""
+    block, why = council_preset_lookup(cfg, preset_name)
+    if block is None:
+        raise ValueError(why)
+    r = cfg["routing"]
+    targets = r["targets"]
+    kinds = known_profiles(core, cfg)
+    asg: dict[str, dict] = {}
+    for role in COUNCIL_ROLES:
+        tname = block["roles"][role]
+        t = targets[tname]
+        driver = kinds[t["profile"]]
+        eff = str(t.get("effort") or "")
+        asg[role] = {"target": tname, "profile": t["profile"], "driver": driver,
+                     "model": str(t["model"]), "effort": eff}
+    return asg
+
+
 def preset_lookup(cfg: dict, name) -> tuple[str | None, str]:
     """Пресет `name` в конфиге: (форма pair|duo, "") либо (None, причина отказа). Без обращения к моделям. Первым проверяется
     проектный слой (пресеты — только машинный слой), затем секция/enabled/имя/блок; полную валидацию делает routing_problems."""
@@ -503,6 +603,7 @@ def routing_problems(core, cfg: dict) -> list[str]:
             continue
         bad += _block_problems(core, cfg, where, sc, block, targets, kinds)
     bad += _presets_problems(core, cfg, r, targets, kinds)
+    bad += _council_presets_problems(core, cfg, r, targets, kinds)
     return bad
 
 
