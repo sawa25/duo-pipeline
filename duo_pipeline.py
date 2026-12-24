@@ -1266,8 +1266,9 @@ def save_json(path: Path, data: dict) -> None:
     """Атомарная запись (pipework2 P4): временный файл в той же директории +
     os.replace. Прежний `write_text` при падении/kill посреди записи оставлял
     усечённый state.json (инцидент потери state целиком, 12.10.2026)."""
+    import threading
     path = Path(path)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
     try:
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, path)
@@ -8087,14 +8088,12 @@ def cmd_council(cfg: dict, args) -> None:
         if not preset_name:
             sys.exit("council: не указан --preset (пример: --preset councilastra). "
                      "Задай в routing.council_presets машинного слоя конфига.")
-        sys.path.insert(0, str(SCRIPT_DIR))
-        import routing as R
+        # assignments: {council.a: {target, profile, driver, model, effort}, ...}
+        R, _core = routing_modules()
         block, why = R.council_preset_lookup(cfg, preset_name)
         if block is None:
             sys.exit(f"council: {why}")
-        # assignments: {council.a: {target, profile, driver, model, effort}, ...}
-        import duo_core
-        assignments = R.council_assignments(duo_core, cfg, preset_name)
+        assignments = R.council_assignments(_core, cfg, preset_name)
 
         profile = getattr(args, "profile", None) or (c.get("profile") if isinstance(c, dict) else "concept")
         if profile not in COUNCIL_PROFILES:
@@ -8141,7 +8140,29 @@ def cmd_council(cfg: dict, args) -> None:
         data_block = _make_data_block()
 
         # --- транспорт ---
-        driver_pool = R.DriverPool(duo_core, cfg)
+        driver_pool = R.DriverPool(_core, cfg)
+
+        # --- P2 Н72: предполёт — резолв slug моделей целей ДО первого платного вызова ---
+        for role, asg in assignments.items():
+            drv_kind = asg.get("driver", "")
+            if drv_kind in ("agy", "codex"):
+                try:
+                    models = driver_pool.driver(asg["profile"]).list_models()
+                except _core.EnvironmentProblem as e:
+                    council_state["status"] = "incomplete"
+                    st["council"] = council_state
+                    p.save_state(st)
+                    sys.exit(f"council: не удалось получить каталог моделей для цели "
+                             f"{asg.get('target', '?')} ({drv_kind}): {e}")
+                slugs = [m["slug"] for m in models if isinstance(m, dict)]
+                want = asg["model"]
+                if want not in slugs:
+                    council_state["status"] = "incomplete"
+                    st["council"] = council_state
+                    p.save_state(st)
+                    sys.exit(f"council: цель {asg.get('target', '?')} ({want!r}) не в "
+                             f"`{drv_kind} models`; доступные slug: {', '.join(slugs[:20])}. "
+                             f"Поправь routing.targets в машинном слое")
 
         def _call_drv(role: str, prompt: str) -> tuple[str, float]:
             """Вызов одного эксперта через драйвер. Возвращает (ответ, стоимость)."""
